@@ -1,7 +1,7 @@
 # Intent Hunter
 
 ```sh
-python3 -m intent_hunter run path/to/app.apk --through report --out runs/app
+python3 -m intent_hunter run path/to/app.apk --out runs/app
 ```
 
 Read the report at `runs/app/report.md`.
@@ -28,7 +28,7 @@ Model:  qwen/qwen3.5-9b
 Start the server with that model, then run the normal command. Override either value when needed:
 
 ```sh
-python3 -m intent_hunter run path/to/app.apk --through report --out runs/app \
+python3 -m intent_hunter run path/to/app.apk --out runs/app \
   --model-server http://127.0.0.1:1234 \
   --model qwen/qwen3.5-9b
 ```

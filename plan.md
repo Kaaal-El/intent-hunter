@@ -198,3 +198,4 @@ The earlier Stage 6 based whole-APK experiment was removed at the user's request
 | Verified | Report location in usage documentation. | README now runs through report assembly and points to `runs/app/report.md`. |
 | Verified | Pipeline overview in usage documentation. | README now shows each stage, its purpose, and primary output in a compact pipeline table. |
 | Verified | Setup and local AI configuration in usage documentation. | README now lists Python and external tool requirements, virtual-environment setup, model defaults, override flags, and pending-review behavior. |
+| Verified | Default report-stage execution command in usage documentation. | README commands omit `--through report`; the default run reaches report assembly. |
