@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.intenthunter.graph">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application>
+        <activity android:name=".GraphActivity" android:exported="true" />
+        <activity-alias android:name=".GraphAlias" android:targetActivity=".GraphActivity"
+            android:exported="true" />
+        <activity android:name=".OtherActivity" android:exported="true" />
+    </application>
+</manifest>

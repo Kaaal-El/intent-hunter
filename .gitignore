@@ -1,0 +1,53 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+ENV/
+.env/
+*.env
+*.env.*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Generated analysis and build output
+runs/
+tmp*/
+sootOutput/
+build/
+dist/
+target/
+out/
+.gradle/
+*.apk
+*.aab
+*.dex
+*.class
+*.jar
+*.aar
+*.log
+
+# Generated fixture output
+fixtures/**/*.apk
+fixtures/**/*.aab
+fixtures/**/*.dex
+fixtures/**/*.class
+fixtures/**/build/
+fixtures/**/out/
+
+# Local IDE and operating-system files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.idea/
+.vscode/
+*.swp
+*.swo
+

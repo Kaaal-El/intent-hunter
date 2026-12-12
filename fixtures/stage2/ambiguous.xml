@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.intenthunter.components">
+    <uses-sdk android:targetSdkVersion="34" />
+    <application android:enabled="false">
+        <activity android:name=".MissingExport">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".ResourceExport" android:exported="@bool/exported" />
+        <activity-alias android:name=".InvalidAlias" android:targetActivity=".Missing"
+            android:exported="true" />
+        <provider android:name=".Provider" android:authorities="org.intenthunter.components" />
+    </application>
+</manifest>

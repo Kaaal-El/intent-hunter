@@ -1,0 +1,3 @@
+package org.intenthunter.fixture;
+
+public final class First {}

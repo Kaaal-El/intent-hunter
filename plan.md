@@ -1,0 +1,200 @@
+# Intent Hunter implementation plan
+
+## Current status
+
+Stages 1 through 7 and Stage 8 report assembly are complete. Stage 8 fixture-wide live model verification is open.
+
+## Goal and scope
+
+Analyze one APK locally without executing it. Trace exported activities and aliases through the app's call graph, identify Intent and Bundle readers and consumers, and explain their behavior with a local model. Inventory services, receivers, and providers for later tracing.
+
+The first release includes Intent extras, Bundles, and Intent data URIs.
+
+A local CLI runs one agent per task in dependency order. Each agent is individually runnable with declared inputs and outputs. Android and JVM tools produce evidence. Stage 7 uses static usage classification and reserves the local model for behavior that needs interpretation.
+
+## Review and approval
+
+- [x] Approve one APK per run and tracing from exported activities and aliases.
+- [x] Include Intent data URIs alongside extras and Bundles in the first release.
+- [x] Record the local model server and model name before implementing its adapter. Use `http://127.0.0.1:1234` and `qwen/qwen3.5-9b`.
+- [x] Approve the implementation checklist and acceptance checks below.
+
+## Implementation stages
+
+### CLI progress and stage logs
+
+- [x] Stage entry and outcome logs go to stderr. Python and JVM work report counts. SDK and local-model waits show elapsed time. All 21 tests passed with the Android SDK and JADX. Checks covered interactive rendering, redirected stderr, stage ordering, failed intake, pending model review, and byte-identical pipeline and standalone artifacts.
+- [x] Plan deduplicated behavior batches before inference and spool input packets to a temporary file. Show the fixed batch total, percentage, and request attempt. The fixture test double advanced from 0% to 100% across seven planned batches. Retry and terminal wait checks kept the denominator fixed. All 26 tests passed with the Android SDK and JADX.
+
+### 1. APK intake and run contracts
+
+Verified with unsigned Android SDK fixtures and CLI acceptance tests.
+
+- [x] Define the CLI, versioned artifact schemas, and a small fixture APK with expected outputs. Record the APK hash, tool versions, and stage status per run.
+- [x] **Intake agent · local tools.** Validate the APK and inventory every DEX file. Reject unsupported split APK inputs with a clear status.
+- [x] **Pass check.** Process a multidex fixture and reject a malformed APK. A failed prerequisite must prevent dependent stages from starting.
+
+Verified both CLI commands, SHA-256 values, deterministic output for the same APK, all version 1 schema constraints on fixture outputs, split and malformed input diagnostics, and blocked downstream stages. Stage 1 checks ZIP integrity, manifest structure and split declarations, and DEX headers. Full DEX parsing starts in Stage 3.
+
+### 2. Manifest and exported components
+
+- [x] **Manifest extraction agent · Android SDK.** Decode `AndroidManifest.xml` with `apkanalyzer`.
+- [x] **Component inventory agent · XML and Android rules.** Record declared and effective export status, target SDK, enabled state, permissions, filters, and alias targets. Flag ambiguous declarations.
+- [x] **Pass check.** Compare fixtures with explicit export flags, legacy defaults, disabled or permission-protected activities, and aliases against expected inventory records.
+
+Verified six acceptance tests on Python 3.12.16, including a fixture built with Android SDK Build Tools 34.0.0 and decoded by Command-Line Tools 24.0. Checked all five component types, modern export ambiguity, provider permission rules, standalone agents, and blocked stages on extraction failure. The documented pipeline command discovered the SDK and inventoried eight components. Manifest-only results omit device overrides and caller permission grants.
+
+### 3. DEX index and activity roots
+
+- [x] **DEX indexing agent · JVM.** Index class hierarchies, methods, and invocation instructions across all DEX files. Use full method descriptors and retain the DEX file and instruction offset for each call site.
+- [x] **Entry point agent · JVM.** Resolve configured activity lifecycle callbacks, including inherited app implementations. Keep each alias as a distinct root mapped to its target.
+- [x] **Pass check.** Resolve an inherited callback and a cross-DEX invoke. Confirm overloaded methods get distinct IDs and an alias maps to the expected callback.
+
+All eight acceptance tests passed on Python 3.12.16 with JADX 1.5.7 and Android Studio JDK 25. The SDK fixture verified both overloaded cross-DEX references and their offsets against `dexdump`. The activity and its alias resolve to the same inherited callback. The checks also covered disabled aliases, an external superclass, standalone artifact parity, and downstream blocking after a DEX checksum failure. The default CLI smoke test resolved two roots with eight configured signatures. Invocation targets that require dynamic resolution remain open for later analysis.
+
+### 4. Reachable call graph
+
+- [x] **Dispatch resolution agent · JVM.** Resolve direct targets and list candidates for virtual and interface calls. Record unresolved framework, reflection, native, and dynamically loaded edges where detectable.
+- [x] **Graph traversal agent · graph code.** Traverse per root until no new reachable methods remain. Preserve cycles, shared methods, and edge provenance. Write `call-graph.json` and flag any interrupted traversal.
+- [x] **Pass check.** Verify per-root reachability, a recursive cycle, an interface dispatch with multiple candidates, and an unresolved edge.
+
+All ten acceptance tests passed. The SDK fixture verified distinct activity roots, alias reachability, shared methods, recursion, multiple interface and virtual candidates, and preserved call-site offsets. Checks also covered framework, native, reflection, and dynamic loading boundaries, byte-identical standalone outputs, mismatched APK hashes, and simulated traversal interruption. The default pipeline reached both overloaded cross-DEX methods on the Stage 3 fixture. Dispatch uses the indexed APK class hierarchy. Runtime receiver types, external implementations, and indirect calls can affect coverage.
+
+### 5. Intent and Bundle read sites
+
+- [x] **Input discovery agent · JVM.** Find supported Intent and Bundle getters, including Intent data URI reads, in the reachable graph. Record the method, offset, known key when applicable, and receiver origin. Distinguish the `onNewIntent` argument, `getIntent()`, saved state, and unknown bundles.
+- [x] **Pass check.** Identify direct extras, reads from the `getExtras()` bundle, saved-state reads, and data URI reads. Preserve unknown keys and origins explicitly.
+
+All 11 acceptance tests passed on Python 3.12.16 with JADX 1.5.7 and Android SDK Build Tools 34.0.0. The Stage 5 fixture verified 13 read sites, including a nested Bundle, both Intent entry origins, saved state, switch-dependent keys, and an exception handler. The artifact matched byte for byte between the default pipeline and standalone command. Checks verified edge offsets and root references, rejected mismatched or interrupted graphs, and confirmed an empty read list for the multidex fixture. Key and receiver tracking is intraprocedural. Calls through application methods, field reads, and conflicting register states can leave keys or origins unknown.
+
+### 6. Downstream value flow
+
+- [x] **Value flow agent · JVM.** Follow candidate values through supported assignments, arguments, returns, and fields. Record readers, forwarding methods, consumers, and where tracking stops.
+- [x] **Pass check.** Follow a value through multiple methods and a return, keep unrelated values out of the trace, and report a boundary where flow cannot be resolved.
+- [x] **Coverage and review handoff.** Check explicit call-site coverage in reachable DEX methods and test alternate branches and dispatch candidates. Carry per-root unresolved calls and stable read, method, and edge references into the review evidence.
+
+All 12 acceptance tests passed. Compilation with `javac --release 17` and default Stage 3, 4, and 6 pipeline runs also passed. Stage 6 produced nine input traces and 76 evidence records on the SDK fixture. It checked 51 explicit call sites for both the activity and its alias and two for the separate activity. The regression test rejects a graph with a missing DEX invoke and an input read with a mismatched edge. It verifies two interface implementations, recursion, call-site-specific returns, wide and range arguments, static and instance fields, local handlers, array element reads, modeled String and URI operations, and unrelated values excluded from the trace. Standalone and pipeline outputs matched byte for byte.
+
+Expanded the default activity entries to include construction, additional lifecycle callbacks, saved-state overloads, and activity results. Input discovery recognizes inherited getters on indexed Intent subclasses. The review contract is documented in [README.md](README.md#value-flow-and-review-evidence). It covers input, root, method, and call references, argument positions, and per-root limits. Dispatch remains conservative and field writes join by declaration per root. Opaque calls, dynamic dispatch mechanisms such as reflection, implicit class initialization, and callbacks delivered through unmodeled framework paths remain coverage gaps.
+
+### 7. Local AI review
+
+- [x] Optimized Stage 7 and verified memory safeguards. The old planner would submit 180 requests on the Stage 6 fixture. The test double used 10 requests with single-window behavior review and 7 with batching. The live batched run completed 98 windows in 9 requests and 88.6 seconds, including retries. A focused live check recovered the fixture's Boolean branch and `1L` addition with the expected citations. All 25 tests passed with the Android SDK and JADX, including partial-response retries, host memory pressure, model memory errors, context overload, and request and response size limits.
+
+The agreed server URL is `http://127.0.0.1:1234`. An earlier sandbox request to `/v1/models` returned HTTP 403 with `not_allowed_local`. The current Codex shell reached it with HTTP 200 and received four model IDs. A request to `/v1/chat/completions` using `qwen/qwen3.5-9b` returned `OK` with finish reason `stop`. The adapter also received and validated structured fixture responses from both review agents.
+
+- [x] Connect the agreed model through a local adapter with timeouts and response schema validation. Use a test double until the model is available. Supply focused evidence and optional JADX snippets.
+- [x] **Usage review agent.** Classify recognized reads, forwarding, and consumers from static evidence. Preserve uncertainty around opaque operations and cite evidence IDs.
+- [x] **Behavior explanation agent · local AI.** Explain applicable defaults, validation, branching, transformations, and forwarding. Cite evidence and flag uncertainty.
+- [x] **Pass check.** Compare real-model output against known fixture behavior. Check malformed responses and references to missing evidence. Preserve deterministic artifacts and mark review pending when the model is unavailable.
+
+Verified both agents using two representative fixture chains with focused source excerpts. The live model cited the Boolean extra's `false` default and conditional use. It also cited the addition of `1L` and the argument forwarded to `Helpers.number`. Four results were stored separately and a repeat run reused all four. The checks validate the response schema and citation scope. Model claims still require review for semantic accuracy. The fixture-wide live run remains part of Stage 8.
+
+Approved review design.
+
+- Build each review item from one exported root, one input read, and one evidence-supported call chain. Keep aliases and alternative dispatch targets distinct. Use call-site IDs and control-flow evidence to establish ordering. Mark recursion, unresolved calls, and field joins where a precise chain cannot be established.
+- Use static classification for usage and routine transfers. Deduplicate equivalent behavior windows and batch them within the request budget. Run one inference request at a time, check host memory when supported, and pause on model memory errors. Split long chains at call boundaries with shared evidence IDs and include only relevant source snippets.
+- Validate each response as structured data. Require claims to cite evidence included in the request. Allow explicit unknowns. Treat APK strings and decompiled code as data. Save the two validated results and their statuses per item, and keep an index of completed and pending work so a retry can resume by item and query.
+- Extend fixture checks to cover distinct dispatch candidates, recursion, long-chain splitting, missing or foreign citations, and resume after a model failure. Use `qwen/qwen3.5-9b` for the real-model fixture check.
+
+### Proposed correction to Stages 5–7 · Exported activity Intent provenance
+
+Status: source-linked tracing and default review filtering are verified. The APK passed the 10-method acceptance check. The Stage 8 standalone report rendered the saved APK analysis.
+
+`app-debug.apk` has one exported activity and 16 resolved entry methods, including 13 inherited from AndroidX. Static reachability found 94 read sites. The app's `handleDeepLink(Intent)` contains one `Intent.getData()` read, currently marked `unknown`. The call graph shows `onCreate` calling `getIntent()` and `handleDeepLink(Intent)`, and `onNewIntent` calling the same helper. Verify the argument registers when adding the regression. A snapshot recorded 7,514 review chain files for that one read. The run later reported `local_review_interrupted`.
+
+Stage 5 currently tracks receiver origin within each method, so a helper parameter loses the link to the activity entry. Stage 6 then seeds value flow from every reachable read. Its parameter bindings merge callers per target and argument position within a root. Its field bindings also merge by declaration within a root. Together with class-hierarchy dispatch, these joins can attach unrelated call contexts to a read. Stage 7 now groups downstream evidence, but its representative route to the reader is still based on reachability.
+
+- [x] **Model lifecycle handoffs.** The fixture verified a first read in `onStart`, an `onCreate` field write read in `onResume`, and both outcomes of conditional `setIntent()` on redelivery. Fresh launch, restart, and redelivery use distinct callback sequences on the same activity instance. Repeated and unmodeled framework sequences remain coverage limits. [Android lifecycle](https://developer.android.com/guide/components/activities/activity-lifecycle) · [Activity API](https://developer.android.com/reference/android/app/Activity#getIntent())
+- [x] **Hand off the source candidates.** Stage 6 uses the existing Stage 4 callback and invoke references together with Stage 5 getter candidates. It verifies the `getIntent()` receiver and the `onNewIntent` argument before adding a trace. The fixture verified a helper with no Intent argument and preserved separate alias roots. Stage 5 still inventories saved-state, activity-result, and unknown-origin reads. Stage 6 leaves unlinked candidates with empty root lists.
+- [x] **Follow source-linked invocations in Stage 6.** The fixture verified exact DEX argument slots, independent calls to the same helper, matching returns, inherited reachability, recursion, and static and current-activity field transfers. The APK run verified exact platform `String` receiver filtering. Ambiguous dispatch, per-instance field joins, opaque operations, and unmodeled Intent copies remain coverage limits.
+- [x] **Group shared continuations in Stage 7.** Write one graph per root and read with one segment per method and call link. Preserve alternative dispatch, recursion, and disconnected evidence. All 13 review tests passed using workspace scratch directories. Replaying `runs/review3` produced 94 graphs, including one for `handleDeepLink`, and preserved all 1,058,838 read-to-evidence references exactly once per graph. The replay used the existing Stage 6 artifacts and did not submit model requests. The handler graph still contains 1,342 candidate methods pending tighter upstream provenance.
+- [x] **Plan review from the source-linked evidence graph.** Stage 7 validates the supplied DEX entry paths, preserves both origins, and filters candidates without linked roots. Tests verified shared continuations and distinct dispatch and consumer references. The index and CLI report graph and APK method counts separately from windows and requests.
+- [x] **Verify on `app-debug.apk`.** The pipeline traced both `onCreate` via `getIntent()` and `onNewIntent` via its argument into `handleDeepLink`. Static usage review completed with one graph, eight distinct APK methods, 11 windows, and zero model requests. Of 94 getter candidates, 93 had no linked incoming source. The standalone value-flow rerun reproduced the pipeline artifact byte for byte.
+- [x] **Verify precision and coverage on focused fixtures.** All 28 tests passed with the Android SDK and JADX. The suite covered a helper called with an incoming Intent and an unrelated Intent, argument-slot precision, distinct returns, lifecycle field flow, saved-state and Intent-derived Bundle discovery, inheritance, aliases, recursion, and review grouping. Fourteen review tests passed after adding the graph and method metrics. Workspace permissions prevented automatic scratch-directory cleanup.
+
+### 8. Report and end-to-end verification
+
+Status: the SDK-backed suite passed all 29 tests. The Stage 6 fixture produced both reports with completed review from a test double and with review pending against an unavailable server. Checks verified linked calls, alias coverage, cross-file citations, invalid citation rejection, static-only reports in a separate directory, and byte-identical pipeline and standalone reports for the same artifacts. The multidex fixture completed with zero reads and zero model requests. The live run against the configured loopback server was blocked by the sandbox, so fixture-wide verification with `qwen/qwen3.5-9b` remains open.
+
+- [x] **Report assembly agent · validation and rendering.** Write `intent-usage.json` and `report.md` with representative root-to-use paths, evidence references, and coverage gaps.
+- [ ] **Pass check.** Run the fixture through the CLI with and without the local model. Verify cross-file references, consistent deterministic output for the same input and settings, and accurate stage status when coverage is partial.
+- [x] **Show consumer calls in Markdown.** In `runs/app-report-20261212-203034`, Stage 6 tracked the URL argument at `WebView.loadUrl(String)`. The Markdown grouped evidence by caller and omitted the target. The report now shows the declared target, call site, argument words, and evidence IDs. All 29 tests passed, including coverage for modeled and external calls. Replayed the saved analysis into `runs/app-report-20261212-203034-rendered` and verified the redelivery entry, the tracked call at offset 67, matching static evidence, and byte-identical repeated output. The saved model review still has one pending query.
+- [x] **Shorten Markdown paths.** Present entry callbacks, input reads, and downstream uses in Java style. Keep full descriptors and review evidence in linked JSON. All 30 tests passed. The saved WebView run rendered in 27 lines instead of 128. Repeated rendering matched byte for byte, and the evidence JSON matched the previous rendering. The saved trace has a query-parameter call signature but no literal argument for that call, so Markdown displays `Uri.getQueryParameter(String)`.
+
+## FlowDroid integration
+
+- [x] Confirm upstream FlowDroid CLI availability and the 2.15.1 release. The official README says the CLI uses `soot-infoflow-cmd-jar-with-dependencies.jar`; source checkout is available under `/tmp/flowdroid-2.15.1` for evaluation. The attempted Maven coordinate `de.tud.sse:soot-infoflow-cmd:2.15.1` was invalid and is not the upstream group ID.
+- [ ] In progress. Implement and verify the separate `flowdroid` command with the upstream 2.15.1 CLI. Implement a distinct FlowDroid CLI integration for whole-APK Intent source-to-sink analysis. Generate configured Intent getter sources and focused app method sinks, invoke FlowDroid itself, preserve its result paths, and render those results into readable Markdown.
+- [ ] Verify the FlowDroid path on fixtures and an APK. Confirm configured sources and sinks, path output, method and instruction mapping, runtime, and clear failure behavior when FlowDroid or Android platforms are unavailable.
+
+The previous `intent_hunter.apk_usage` command and its Markdown report used Intent Hunter's Stage 6 value-flow engine. They did not invoke FlowDroid and have been removed. FlowDroid's method-level sources can include reads from unrelated Intent instances, so its report must describe configured source-to-sink paths without claiming Intent Hunter's incoming-Intent provenance or exported-root attribution unless verified.
+
+The earlier Stage 6 based whole-APK experiment was removed at the user's request because it did not use FlowDroid. Its standalone command, report renderer, tests, and README usage section are removed. Implement FlowDroid directly in the separate integration tracked above.
+
+## Planned outputs
+
+| File | Contents |
+| --- | --- |
+| `AndroidManifest.xml` | Decoded APK manifest |
+| `run.json` | APK hash, tool versions, stage status, and diagnostics |
+| `apk-inventory.json` | Schema version, APK hash, and DEX member names, sizes, hashes, versions, and classpath indices |
+| `component-inventory.json` | Schema version, manifest component declarations, inferred defaults, and warnings |
+| `dex-index.json` | Schema version, APK hash, class hierarchy, method descriptors, and invocation offsets |
+| `activity-roots.json` | Schema version, APK hash, exported activity and alias roots, and lifecycle callback resolution |
+| `dispatch.json` | Schema version, APK hash, canonical methods, call-site targets, and unresolved dispatch reasons |
+| `call-graph.json` | Schema version, component inventory, activity roots, method signatures, call-site edges, and unresolved edges |
+| `input-reads.json` | Schema version, APK hash, reachable read sites, getter and key status, receiver origin, and call graph references |
+| `value-flow.json` | Schema version, APK hash, per-root read traces, and evidence for forwarding, consumption, and unresolved boundaries |
+| `local-review/index.json` | Model and per-window query statuses with references to each review result |
+| `local-review/<chain>/chain.json` | Exported root, input read, linked calls, and evidence references |
+| `local-review/<chain>/<window>/<agent>-<request>.json` | One usage or behavior result with citations and validation status |
+| `intent-usage.json` | Schema version, input origins, value-flow evidence, and local AI annotations |
+| `report.md` | Representative activity-to-use paths, behavior explanations, and coverage limits |
+
+## Progress log
+
+| State | Work | Verification or next decision |
+| --- | --- | --- |
+| Planning complete | Created the tracker and the per-step update rule in `AGENTS.md`. | Verified the plan link. |
+| Plan revised | Split implementation into eight stages and added a pass check for each. | Verified stage numbering, pass checks, and the approval gate. |
+| Pending approval | First-release scope and implementation checklist. | Review the open decisions above before starting implementation. |
+| Approved | First-release scope and implementation checklist. | Include Intent data URIs. Choose the local model before Stage 7. |
+| In progress | Stage 1 contracts and APK intake. | Verify multidex intake, malformed APK rejection, and prerequisite handling. |
+| Defined | Stage 1 CLI and version 1 JSON contracts. | Check the emitted artifacts against the contracts during fixture verification. |
+| Implemented | APK validation, split detection, and DEX inventory. | Fixture build and CLI acceptance checks are pending. |
+| Built | SDK-generated multidex and split fixtures, plus malformed input and expected results. | The first build generated both APKs. Host permissions blocked deletion of the temporary directory. |
+| Verified | Stage 1 contracts and APK intake. | Rebuilt the fixtures with Android SDK Build Tools 34.0.0 and passed all three acceptance tests on Python 3.9.6. PyPI access blocked installation of the independent JSON Schema validator. A standard-library check exercised every constraint in both schemas. The first build left an empty temporary directory tree. |
+| Verified | Stage 2 manifest extraction and component inventory. | Passed fixture and CLI checks with the installed Android SDK and Python 3.12.16. |
+| Verified | Stage 3 DEX index and activity roots. | Verified inherited callbacks, distinct aliases, overloaded cross-DEX invocations, and DEX failure handling. |
+| In progress | Stage 4 dispatch resolution and call graph traversal. | Verify root reachability, recursion, interface candidates, and unresolved edges. |
+| Implemented | Stage 4 JVM dispatch, per-root traversal, and standalone CLI agents. | The first SDK fixture run produced interface defaults, virtual overrides, a recursive cycle, and unresolved boundaries. Standalone parity and interruption checks are pending. |
+| Verified | Stage 4 dispatch and reachable call graph. | Passed all ten acceptance tests and the default multidex pipeline smoke test. |
+| In progress | Stage 5 reachable Intent and Bundle read discovery. | Verify getter signatures, key and receiver tracking, and standalone output parity. |
+| Implemented | Stage 5 JVM discovery, pipeline integration, and a standalone CLI command. | The first SDK fixture scan found 13 reads. Acceptance and regression checks are in progress. |
+| Verified | Stage 5 reachable Intent and Bundle read discovery. | Passed all 11 tests, standalone parity, and the multidex pipeline smoke test. |
+| In progress | Stage 6 downstream value flow. | Verify value propagation through calls, returns, and fields, with explicit analysis boundaries. |
+| Implemented | Stage 6 JVM summaries, review evidence, and call-site coverage validation. | The Stage 5 fixture runs through value flow. Verify cross-method values and coverage regressions against a dedicated SDK fixture. |
+| Verified | Stage 6 value propagation, expanded activity entries, call mapping checks, and review handoff. | Passed all 12 acceptance tests, standalone parity, Java 17 target compilation, and default pipeline smoke tests. The local model decision remains open for Stage 7. |
+| In progress | Stage 7 evidence preparation and response validation. | The server URL is recorded. Sandbox policy blocked model listing, so the model ID and real-model check remain open. |
+| Verified | Stage 7 local server access. | Listed four models and generated a short response from the Codex shell. The project model choice and real-model fixture check remain open. |
+| Proposed | Stage 7 per-chain review design. | Checked the proposal against the Stage 6 evidence contract and fixture. Review design confirmation, model selection, and implementation checks remain open. |
+| In progress | Stage 7 per-chain review. | Begin implementation using the verified local model and the per-chain design. |
+| Implemented | Stage 7 review planner, loopback adapter, standalone agents, and pipeline integration. | The CLI exposes both agents. Citation, splitting, retry, and fixture checks are in progress. The sandboxed test run cannot access the SDK or JADX. |
+| Verified | Stage 7 deterministic checks and offline review. | Built the Stage 6 fixture artifacts using approved SDK and JADX access. The test double verified alternative targets, aliases, recursion, prompt budgets, citation rejection, snippet scoping, and resume. The standalone CLI marked review pending against an unavailable loopback port. |
+| Verified | Stage 7 offline pipeline. | The CLI left 90 review windows pending when the model was unavailable. The call graph, input reads, and value-flow artifacts matched the baseline byte for byte. All 18 tests passed with the SDK and JADX. |
+| Verified | Stage 7 live fixture review. | Both agents matched the expected behavior for two representative chains. Four stored results were reused on retry. The host denied removal of empty intermediate scratch directories. |
+| Verified | Stage 7 static classification, batching, and memory guards. | The live model completed all 98 fixture windows in 9 requests. The full test suite passed with 25 tests. |
+| Diagnosed | High Stage 7 review-chain count on `app-debug.apk`. | Matched the APK hash to `runs/review3`. One exported root resolves 16 entry methods, reaches 16,337 methods, and yields 94 static read sites. A snapshot contained 7,514 chain files for the activity's single `Intent.getData()` read while review was marked running. The planner enumerates downstream call-site and dispatch combinations before deduplicating model work. The final chain and request totals remain unverified. |
+| Proposed | Track exported activity Intent provenance before planning review. | Checked the application call edges, read origins, and implementation of parameter bindings and chain enumeration. Review approval, DEX register verification, and acceptance checks remain open. |
+| Verified | Stage 7 review graph grouping. | Verified repeated continuations, separate dispatch links, recursion, alias deduplication, prompt budgets, and batch retry behavior in 13 tests. The full test run passed 21 tests and skipped six checks requiring Android tooling. Workspace permissions blocked standard temporary directory cleanup, so tests used dedicated scratch directories. The APK artifact replay verified graph counts and evidence integrity. |
+| Implemented | Source-linked activity Intent tracing and review filtering. | The first focused APK replay found one incoming read with launch and redelivery paths. Exact `String` dispatch narrowed the trace to six downstream APK methods plus two entry methods. The SDK fixture and all 14 focused tests passed. Full pipeline verification is in progress. |
+| Verified | Source-linked activity Intent tracing and review filtering. | Passed all 28 tests, repeated the APK value-flow artifact byte for byte, and completed static review with one graph and eight APK methods. |
+| In progress | Stage 8 report assembly. | Wire the standalone and pipeline commands, then verify reports with complete and pending model review. |
+| Implemented | Stage 8 validation and Markdown and JSON rendering. | The offline fixture wrote both reports after model review went pending. Standalone rendering also passed against the existing APK analysis. |
+| Verified | Stage 8 report assembly. | All 29 tests passed. The fixture checks covered complete test-double review, pending review, cross-file references, and deterministic report replay. |
+| Blocked | Stage 8 fixture-wide live model check. | Sandbox policy blocked access to `127.0.0.1:1234`. The actual CLI run marked local review pending and report assembly passed. |
+| Verified | Repository hygiene and minimal usage documentation. | Added `.gitignore` for generated analysis, build, cache, and local files. Reduced `README.md` to the tool's run command. |
+| Verified | Report location in usage documentation. | README now runs through report assembly and points to `runs/app/report.md`. |
+| Verified | Pipeline overview in usage documentation. | README now shows each stage, its purpose, and primary output in a compact pipeline table. |
+| Verified | Setup and local AI configuration in usage documentation. | README now lists Python and external tool requirements, virtual-environment setup, model defaults, override flags, and pending-review behavior. |

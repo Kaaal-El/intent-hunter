@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Intent Hunter run",
+  "type": "object",
+  "required": ["schema_version", "apk", "tools", "stages", "diagnostics"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "apk": {
+      "type": "object",
+      "required": ["name", "sha256"],
+      "properties": {
+        "name": {"type": "string"},
+        "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "tools": {
+      "type": "object",
+      "required": ["intent_hunter", "python"],
+      "additionalProperties": {"type": "string"}
+    },
+    "stages": {
+      "type": "object",
+      "required": [
+        "intake", "manifest", "dex_index", "call_graph",
+        "input_discovery", "value_flow", "local_review", "report"
+      ],
+      "additionalProperties": {
+        "enum": ["pending", "running", "passed", "failed", "blocked"]
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "code", "message"],
+        "properties": {
+          "stage": {"type": "string"},
+          "code": {"type": "string"},
+          "message": {"type": "string"}
+        }
+      }
+    }
+  }
+}

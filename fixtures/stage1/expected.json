@@ -1,0 +1,11 @@
+{
+  "multidex.apk": {
+    "exit_code": 0,
+    "dex_files": [
+      {"name": "classes.dex", "classpath_index": 1, "version": "035"},
+      {"name": "classes2.dex", "classpath_index": 2, "version": "035"}
+    ]
+  },
+  "malformed.apk": {"exit_code": 1, "diagnostic": "invalid_archive"},
+  "split.apk": {"exit_code": 1, "diagnostic": "unsupported_split"}
+}

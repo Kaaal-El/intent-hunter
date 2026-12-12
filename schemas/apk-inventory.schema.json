@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Intent Hunter APK inventory",
+  "type": "object",
+  "required": ["schema_version", "apk_sha256", "dex_files"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "apk_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "dex_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "size", "sha256", "version", "classpath_index"],
+        "properties": {
+          "name": {"type": "string"},
+          "size": {"type": "integer", "minimum": 112},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "version": {"type": "string", "pattern": "^[0-9]{3}$"},
+          "classpath_index": {"type": ["integer", "null"], "minimum": 1}
+        }
+      }
+    }
+  }
+}

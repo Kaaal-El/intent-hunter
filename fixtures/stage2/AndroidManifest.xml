@@ -1,0 +1,30 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.intenthunter.components">
+    <uses-sdk android:minSdkVersion="16" android:targetSdkVersion="16" />
+    <application android:permission="org.intenthunter.components.APP">
+        <activity android:name=".Private" android:exported="false" />
+        <activity android:name=".Disabled" android:enabled="false" android:exported="true" />
+        <activity android:name=".Protected" android:permission="org.intenthunter.components.START">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="https" android:host="example.test" />
+            </intent-filter>
+        </activity>
+        <activity-alias android:name=".Alias" android:targetActivity=".Protected"
+            android:exported="true" />
+        <activity-alias android:name=".ProtectedAlias" android:targetActivity=".Protected"
+            android:permission="org.intenthunter.components.START" />
+        <service android:name=".Service" />
+        <receiver android:name=".Receiver">
+            <intent-filter>
+                <action android:name="org.intenthunter.components.UPDATE" />
+            </intent-filter>
+        </receiver>
+        <provider android:name=".Provider" android:authorities="org.intenthunter.components"
+            android:readPermission="org.intenthunter.components.READ">
+            <path-permission android:pathPrefix="/records"
+                android:writePermission="org.intenthunter.components.WRITE_RECORDS" />
+        </provider>
+    </application>
+</manifest>

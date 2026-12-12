@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.intenthunter.inputs">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application>
+        <activity android:name=".InputActivity" android:exported="true" />
+        <activity-alias android:name=".InputAlias" android:targetActivity=".InputActivity"
+            android:exported="true" />
+    </application>
+</manifest>

@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.intenthunter.lifecycle">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+    <application>
+        <activity android:name=".ExampleActivity" android:exported="true" />
+        <activity-alias android:name=".ExampleAlias" android:targetActivity=".ExampleActivity"
+            android:exported="true" />
+        <activity-alias android:name=".DisabledAlias" android:targetActivity=".ExampleActivity"
+            android:exported="true" android:enabled="false" />
+    </application>
+</manifest>
