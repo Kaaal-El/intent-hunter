@@ -1,11 +1,13 @@
 """Validate static and review references and assemble the final reports."""
 
 from collections import Counter, defaultdict, deque
+from html import escape
 import json
 import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from typing import NamedTuple
 from urllib.parse import quote
 
 from . import review
@@ -14,6 +16,9 @@ from .graph import read_artifact
 
 class ReportError(ValueError):
     pass
+
+
+REPORT_FILENAME = "report.html"
 
 
 def relative(path, out):
@@ -253,6 +258,22 @@ def assemble(folder, out, index_path=None, expected_hash=None):
                                 for edge, target in metadata["representative_entry_calls"]})
                 chains[chain_id] = (chain, allowed)
 
+        report_calls = {}
+        for identifier, facts in flow.get("report_calls", {}).items():
+            edge = edges[identifier]
+            key = facts["query_parameter"]
+            if key is not None and (type(key) is not str or edge["site"]["target_method"] != QUERY_PARAMETER):
+                raise ReportError(f"Invalid query parameter annotation for {identifier}")
+            guards = []
+            for guard in facts["guards"]:
+                predicate = edges[guard["edge_id"]]
+                target = predicate["site"]["target_method"]
+                if (type(guard["outcome"]) is not bool or edge["site"]["target_method"] not in DESTINATIONS
+                        or predicate["caller"] != edge["caller"] or not target or not target.endswith(")Z")):
+                    raise ReportError(f"Invalid guard annotation for {identifier}")
+                guards.append({**guard, "target": target})
+            report_calls[identifier] = {"query_parameter": key, "guards": guards}
+
         summary, annotations = load_annotations(index_path, out, apk_hash, chains)
         for chain_id, windows in annotations.items():
             chain = chains[chain_id][0]
@@ -261,26 +282,20 @@ def assemble(folder, out, index_path=None, expected_hash=None):
             entry["review"] = windows
             entry["review_chain"] = relative(index_path.parent / chain_id / "chain.json", out)
 
-        return {"schema_version": 1, "apk_sha256": apk_hash, "scope": flow.get("scope", "reachable_reads"),
+        artifact = {"schema_version": 1, "apk_sha256": apk_hash, "scope": flow.get("scope", "reachable_reads"),
                 "artifacts": {name: relative(folder / name, out) for name in
                               ("call-graph.json", "input-reads.json", "value-flow.json")},
                 "local_review": summary, "root_coverage": coverage, "limitations": flow["limitations"],
                 "inputs": list(inputs.values()), "evidence": list(evidence.values())}
+        if report_calls:
+            artifact["report_calls"] = report_calls
+        return artifact
     except (review.ReviewError, KeyError, TypeError, AttributeError, UnicodeError, json.JSONDecodeError) as error:
         raise ReportError(f"Invalid report inputs: {error}") from error
 
 
-def code(value):
-    value = str(value).replace("\n", "\\n").replace("\r", "\\r")
-    runs = re.findall(r"`+", value)
-    if not runs:
-        return f"`{value}`"
-    fence = "`" * (1 + max(map(len, runs)))
-    return f"{fence} {value} {fence}"
-
-
 def link(label, path):
-    return f"[{label}]({quote(path, safe='/')})"
+    return f'<a href="{quote(path, safe="/")}">{escape(label)}</a>'
 
 
 DEX_PRIMITIVES = dict(zip("ZBCSIJFD", ("boolean", "byte", "char", "short", "int", "long", "float", "double")))
@@ -314,52 +329,282 @@ def java_call(method, *, local_owner=None, key=None):
     return f"{prefix}{name}({arguments})"
 
 
-def java_path(methods, local_owner):
-    return " → ".join(code(java_call(method, local_owner=local_owner)) for method in methods)
+COMMON_PLUMBING = {"length", "charAt", "append", "toString", "subSequence", "hashCode", "getClass"}
+PLUMBING_OWNERS = {"Ljava/lang/String;", "Ljava/lang/CharSequence;", "Ljava/lang/StringBuilder;",
+                   "Ljava/lang/StringBuffer;", "Ljava/lang/Object;", "Landroid/net/Uri;"}
+TREE_NODE_LIMIT = 64
+TREE_DEPTH_LIMIT = 8
+QUERY_PARAMETER = "Landroid/net/Uri;->getQueryParameter(Ljava/lang/String;)Ljava/lang/String;"
+DESTINATIONS = {
+    "Landroid/webkit/WebView;->loadUrl(Ljava/lang/String;)V": ("URL",),
+    "Landroid/webkit/WebView;->loadUrl(Ljava/lang/String;Ljava/util/Map;)V": ("URL", "headers"),
+    "Landroid/webkit/WebView;->postUrl(Ljava/lang/String;[B)V": ("URL", "request body"),
+    "Landroid/webkit/WebView;->evaluateJavascript(Ljava/lang/String;Landroid/webkit/ValueCallback;)V":
+        ("JavaScript", "result callback"),
+}
 
 
-def render_uses(root, reader, evidence):
-    owner = reader.split("->", 1)[0]
-    for use in root["consumer_paths"]:
-        calls = use["calls_from_reader"]
-        targets = defaultdict(list)
-        for identifier in use["evidence_ids"]:
-            row = evidence[identifier]
-            if row["edge_id"] is not None and row["target"] is not None:
-                targets[row["target"]].append(row)
-        if not targets and not calls and use["method_id"] == reader:
+class TreeLine(NamedTuple):
+    text: str
+    tone: str = ""
+
+
+def operation_text(row):
+    operation = row["operation"]
+    opcode, target = row["opcode"], row["target"]
+    if operation in {"field_read", "field_write", "field_receiver"}:
+        field = re.fullmatch(r"(L[^;]+;)->([^:]+):.+", target or "")
+        name = f"{java_type(field[1])}.{field[2]}" if field else "field"
+        if operation == "field_receiver":
+            return f"Accesses {name} on tracked receiver"
+        return f"{'Writes' if operation == 'field_write' else 'Reads'} {name}"
+    if operation == "return":
+        return "Returns tracked value"
+    if operation == "derived_instruction":
+        return f"Transforms tracked value ({opcode})"
+    if operation == "instruction" and row["role"] == "consumer":
+        if opcode.endswith("-switch"):
+            return "Switch on tracked value"
+        if opcode in {"if-eqz", "if-nez"}:
+            return "Compare tracked value with zero or null"
+        if opcode.startswith("if-"):
+            return "Compare tracked value"
+        return f"Uses tracked value ({opcode})"
+    if row["role"] == "boundary":
+        return "Tracking stops"
+    return None
+
+
+def tracked_operand(row):
+    word = row["argument_word"]
+    method = DEX_METHOD.fullmatch(row["target"] or "")
+    opcode = row["opcode"].split("/", 1)[0]
+    if word is None or method is None or opcode not in {
+        "invoke-static", "invoke-virtual", "invoke-interface", "invoke-super", "invoke-direct"
+    }:
+        return ""
+    if opcode != "invoke-static":
+        if word == 0:
+            return "receiver"
+        word -= 1
+    for index, parameter in enumerate(DEX_PARAMETERS.findall(method[3]), start=1):
+        width = 2 if parameter in {"J", "D"} else 1
+        if word < width:
+            destination = DESTINATIONS.get(row["target"], ())
+            return destination[index - 1] if index <= len(destination) else f"arg {index}"
+        word -= width
+    return ""
+
+
+def trace_operations(rows):
+    """Group observations for the same call without merging call sites or dispatch candidates."""
+    methods = defaultdict(dict)
+    for row in rows:
+        operation, target = row["operation"], row["target"]
+        if operation == "input_read":
             continue
-        prefix = [call["target"] for call in calls or []]
-        if calls is None:
-            prefix = [use["method_id"]]
-        destinations = []
-        for target, rows in targets.items():
-            ids = ", ".join(dict.fromkeys(row["id"] for row in rows))
-            destinations.append(f"{code(java_call(target, local_owner=owner))} ({ids})")
-        label = java_path(prefix, owner)
-        if destinations:
-            label += (" → " if label else "") + ", ".join(destinations)
-        if calls is None:
-            label += " (call route unresolved)"
-        if label:
-            yield f"- {label}"
-
-
-def render_behavior(root):
-    seen = set()
-    for window in root["review"]:
-        behavior = window["results"]["behavior"]
-        if behavior["status"] != "passed" or behavior.get("source") != "model":
-            continue
-        for claim in behavior["claims"]:
-            category = claim["category"].capitalize()
-            statement = " ".join(claim["statement"].split())
-            key = category, statement
-            if key in seen:
+        if row["edge_id"] is not None:
+            method = DEX_METHOD.fullmatch(target or "")
+            if method and method[1] in PLUMBING_OWNERS and method[2] in COMMON_PLUMBING:
                 continue
-            seen.add(key)
-            escaped = re.sub(r"[\\`*_\[\]<>~&]", r"\\\g<0>", statement)
-            yield f"- **{category}** {escaped} ({link('Evidence', behavior['artifact'])})"
+            key = row["instruction_offset"], row["edge_id"], target or ""
+        elif operation_text(row) is not None:
+            key = row["instruction_offset"], operation, target or ""
+        else:
+            continue
+        methods[row["method_id"]].setdefault(key, []).append(row)
+    return {method: [group for _, group in sorted(groups.items())] for method, groups in methods.items()}
+
+
+def operation_node(rows, candidates, annotations, tracked_calls):
+    row = rows[0]
+    is_call = row["edge_id"] is not None
+    target = row["target"]
+    facts = annotations.get(row["edge_id"], {})
+    label = java_call(target, key=facts.get("query_parameter")) if is_call and target else (
+        operation_text(row) or "Unresolved call"
+    )
+    details = list(dict.fromkeys(operand for row in rows if (operand := tracked_operand(row))))
+    operations = {row["operation"] for row in rows}
+    child = target if "call_argument" in operations else None
+    alternate = child is not None and candidates[row["edge_id"]] > 1
+    if alternate:
+        details.append("possible dispatch target")
+    if operations & {"call_return", "modeled_return"}:
+        details.append("tracked return")
+    reasons = dict.fromkeys(reason for row in rows for reason in row["reasons"])
+    if reasons:
+        details.extend(reason.replace("_", " ") for reason in reasons)
+    tone = "uncertain" if alternate or set(reasons) - {"external_method"} else ""
+    if target in DESTINATIONS:
+        tone = "destination"
+        guard = next((guard for guard in facts.get("guards", []) if guard["edge_id"] in tracked_calls), None)
+        if guard is None:
+            details.append("guard unverified")
+            tone = "destination uncertain"
+        else:
+            outcome = str(guard["outcome"]).lower()
+            details.append(f"guard {java_call(guard['target'])} = {outcome}")
+    elif target == QUERY_PARAMETER:
+        tone = "input"
+    details.append(row["id"])
+    return TreeLine(f"{label} [{', '.join(details)}]", tone), child
+
+
+def branch_node(label, prefix, last, tone=""):
+    connector = "└─ " if last else "├─ "
+    return TreeLine(prefix + connector + label.replace("\n", "\\n").replace("\r", "\\r"), tone)
+
+
+class UsageTree:
+    def __init__(self, rows, annotations=None):
+        rows = list(rows)
+        annotations = annotations or {}
+        tracked_calls = {row["edge_id"] for row in rows if row["argument_word"] is not None}
+        self.branches = {}
+        for method, groups in trace_operations(rows).items():
+            candidates = Counter(group[0]["edge_id"] for group in groups
+                                 if any(row["operation"] == "call_argument" for row in group))
+            self.branches[method] = [operation_node(group, candidates, annotations, tracked_calls) for group in groups]
+        self.expanded = set()
+        self.remaining = TREE_NODE_LIMIT
+
+    def children(self, method, prefix, active=()):
+        self.expanded.add(method)
+        active = (*active, method)
+        branches = self.branches.get(method, [])
+        for index, (line, child) in enumerate(branches):
+            if not self.remaining:
+                yield branch_node("More tracked operations in evidence JSON", prefix, True)
+                return
+            self.remaining -= 1
+            label, tone = line
+            last = index == len(branches) - 1
+            if child in active:
+                label += " (recursive call)"
+            elif child in self.expanded:
+                label += " (continuation shown above)"
+            elif child in self.branches and len(active) >= TREE_DEPTH_LIMIT:
+                label += " (deeper calls in evidence JSON)"
+            yield branch_node(label, prefix, last, tone)
+            if child in self.branches and child not in active and child not in self.expanded:
+                if len(active) < TREE_DEPTH_LIMIT and self.remaining:
+                    yield from self.children(child, prefix + ("   " if last else "│  "), active)
+                elif len(active) < TREE_DEPTH_LIMIT:
+                    yield branch_node("More tracked operations in evidence JSON",
+                                      prefix + ("   " if last else "│  "), True)
+
+    def disconnected(self, reader):
+        reachable = {reader}
+        pending = [reader]
+        while pending:
+            for _, child in self.branches.get(pending.pop(), []):
+                if child is not None and child not in reachable:
+                    pending.append(child)
+                    reachable.add(child)
+        return [method for method in self.branches if method not in reachable]
+
+
+def input_tree(read, root, evidence, annotations):
+    reader = read["method_id"]
+    getter = java_call(read["getter"], key=read["key"])
+    tree = UsageTree((evidence[identifier] for identifier in root["evidence_ids"]), annotations)
+    routes = set()
+    for path in root["entry_paths"]:
+        methods = (path["entry_method"], *(call["target"] for call in path["calls"]))
+        if methods[-1] == reader:
+            origin = path["origin"] or read["receiver_origin"]["kind"]
+            routes.add((origin, methods))
+    ordered = sorted(routes, key=lambda item: (len(item[1]), item))
+    if not ordered:
+        ordered = [("", (reader,))]
+    for index, (origin, methods) in enumerate(ordered[:3]):
+        names = [java_call(method) for method in methods]
+        if len(names) > 4:
+            names = [*names[:2], f"{len(names) - 3} intermediate calls", names[-1]]
+        if index == 0:
+            location = f"{read['dex_file']}@{read['instruction_offset']}"
+            names[-1] += f" reads {getter} [{location}]"
+        else:
+            names[-1] += " (same reader)"
+        if origin:
+            label = {"launch_intent": "Launch", "redelivered_intent": "Redelivery"}.get(
+                origin, origin.replace("_", " ").capitalize()
+            )
+            names[0] = f"{label} · {names[0]}"
+        yield TreeLine(names[0], "input" if index == 0 and len(names) == 1 else "")
+        for depth, name in enumerate(names[1:], start=1):
+            tone = "input" if index == 0 and depth == len(names) - 1 else ""
+            yield branch_node(name, "   " * (depth - 1), True, tone)
+        if index == 0:
+            prefix = "   " * (len(names) - 1)
+            if reader in tree.branches:
+                yield from tree.children(reader, prefix)
+            else:
+                yield branch_node("No downstream operation summarized", prefix, True)
+    if len(ordered) > 3:
+        yield TreeLine(f"{len(ordered) - 3} more entry paths in evidence JSON")
+    detached = tree.disconnected(reader)
+    if detached:
+        yield TreeLine("")
+        yield TreeLine("Other tracked methods (call route from reader unresolved)", "uncertain")
+        for method in detached:
+            if method in tree.expanded:
+                continue
+            if not tree.remaining:
+                yield TreeLine("More tracked methods in evidence JSON")
+                break
+            tree.remaining -= 1
+            yield TreeLine(java_call(method))
+            yield from tree.children(method, "")
+
+
+HTML_START = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intent usage report</title>
+<style>
+:root { color-scheme: light dark; --ink:#192536; --paper:#f3f6fa; --surface:#fff;
+  --border:#d4dce7; --blue:#124f9b; --purple:#662c9a; --amber:#8a4b00;
+  --blue-bg:#edf5ff; --purple-bg:#f6effc; --amber-bg:#fff4dc; }
+@media (prefers-color-scheme: dark) {
+  :root { --ink:#e1e9f5; --paper:#111723; --surface:#181f2d; --border:#39465b;
+    --blue:#9ccaff; --purple:#dbb7ff; --amber:#ffcc7e;
+    --blue-bg:#192d48; --purple-bg:#302243; --amber-bg:#392b17; }
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--paper); color:var(--ink); font:1rem/1.55 system-ui,sans-serif; }
+main { max-width:75rem; margin:auto; padding:clamp(1rem,4vw,3rem); }
+h1 { margin:0 0 .4rem; font-size:clamp(1.8rem,5vw,2.75rem); line-height:1.15; }
+h2, h3 { overflow-wrap:anywhere; }
+h2 { margin-top:2rem; }
+h3 { margin:0 0 .7rem; font-size:1rem; }
+a { color:var(--blue); }
+article { background:var(--surface); border:1px solid var(--border); border-radius:.65rem;
+  margin:.75rem 0; padding:clamp(.65rem,2vw,1.1rem); }
+pre { margin:0; font: .875rem/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;
+  white-space:pre-wrap; overflow-wrap:anywhere; tab-size:2; }
+.input { color:var(--blue); background:var(--blue-bg); }
+.destination { color:var(--purple); background:var(--purple-bg); font-weight:650; }
+.uncertain { color:var(--amber); background:var(--amber-bg); }
+.destination.uncertain { color:var(--purple); border-inline-end:.2em solid var(--amber); }
+</style>
+</head>
+<body><main>"""
+
+
+def render_input(read, root, evidence, annotations):
+    source = escape(java_call(read["getter"], key=read["key"]))
+    if read["key_status"] == "unknown":
+        source += " (key unresolved)"
+    yield f"<article><h3><code>{source}</code></h3>"
+    rendered = []
+    for text, tone in input_tree(read, root, evidence, annotations):
+        escaped = escape(text)
+        rendered.append(f'<span class="{tone}">{escaped}</span>' if tone else escaped)
+    yield "<pre><code>" + "\n".join(rendered) + "</code></pre></article>"
 
 
 def render(artifact):
@@ -368,94 +613,71 @@ def render(artifact):
     coverage = artifact["root_coverage"]
     summary = artifact["local_review"]
     evidence = {row["id"]: row for row in artifact["evidence"]}
-    roots = {root["component"]: root for root in coverage}
-    details = link("Full evidence and signatures", "intent-usage.json")
-    root_label = "root" if len(coverage) == 1 else "roots"
-    lines = [
-        "# Intent usage report", "",
-        f"{len(coverage)} exported activity or alias {root_label}. "
-        f"{linked} of {len(inputs)} input reads linked to incoming values.", "",
-        details + ".", "",
-    ]
-    if not linked:
-        lines.extend(["No linked input traces were found.", ""])
+    by_component = defaultdict(list)
     for item in inputs:
-        read = item["read"]
-        getter = code(java_call(read["getter"], key=read["key"]))
-        reader = read["method_id"]
         for root in item["roots"]:
-            component = root["component"]
-            implementation = roots[component]["implementation"].replace(".", "/")
-            owner = f"L{implementation};"
-            heading = component.rsplit(".", 1)[-1]
-            if roots[component]["type"] == "activity-alias":
-                heading += " (alias)"
-            lines.extend([f"## {code(heading)} · {getter}", ""])
-            for path in root["entry_paths"]:
-                origin = path["origin"] or read["receiver_origin"]["kind"]
-                label = {"launch_intent": "Launch", "redelivered_intent": "Redelivery"}.get(
-                    origin, origin.replace("_", " ").capitalize()
-                )
-                methods = [path["entry_method"], *(call["target"] for call in path["calls"])]
-                lines.append(f"- **{label}** {java_path(methods, owner)} → {getter}")
-            uses = list(render_uses(root, reader, evidence))
-            if uses:
-                lines.extend(["", "**Calls using this input**", "", *uses])
-            elif root["consumer_paths"]:
-                lines.extend(["", "The input is used within the reader."])
-            else:
-                lines.extend(["", "No downstream use was identified."])
-            lines.append("")
-            explanations = list(render_behavior(root))
-            if explanations:
-                lines.extend(["**Local model observations**", "", *explanations, ""])
-            if "review_chain" in root:
-                lines.extend([link("Review evidence", root["review_chain"]), ""])
-
-    lines.extend(["## Coverage and review", ""])
-    if linked < len(inputs):
-        lines.append(f"- {len(inputs) - linked} input reads have no linked trace.")
+            by_component[root["component"]].append((item["read"], root))
+    annotations = artifact.get("report_calls", {})
+    details = link("Evidence JSON", "intent-usage.json")
+    scope = "activity or alias" if len(coverage) == 1 else "activities and aliases"
+    lines = [
+        HTML_START,
+        "<h1>Intent usage report</h1>",
+        f"<p>Linked {linked} of {len(inputs)} detected reads across {len(coverage)} scanned exported {scope}. "
+        f"{details} contains full paths, coverage gaps, and model observations.</p>",
+    ]
     for root in coverage:
-        component = code(root["component"].rsplit(".", 1)[-1])
+        component = root["component"]
+        heading = f"<code>{escape(component)}</code>"
+        if root["type"] == "activity-alias":
+            heading += f" (alias of <code>{escape(root['implementation'])}</code>)"
+        lines.append(f"<section><h2>{heading}</h2>")
+        traces = by_component[component]
+        if not traces:
+            lines.append("<p>No linked input traces were found.</p>")
+        for read, entry in traces:
+            lines.extend(render_input(read, entry, evidence, annotations))
+        lines.append("</section>")
+
+    lines.append("<section><h2>Coverage</h2><ul>")
+    lines.append("<li>Sibling branches show separate observed uses. App branches show possible tracked calls "
+                 "within the same read trace. Argument numbers identify tracked positions.</li>")
+    lines.append("<li>Guard labels identify a verified branch outcome in the caller. Runtime reachability "
+                 "requires verification.</li>")
+    if not linked and not coverage:
+        lines.append("<li>No linked input traces were found.</li>")
+    for root in coverage:
         sites = len(root["unresolved_edge_ids"])
         callbacks = len(root["unresolved_callbacks"])
         if sites or callbacks:
-            lines.append(f"- {component} has {sites:,} unresolved calls and {callbacks:,} unresolved callbacks.")
+            component = escape(root["component"])
+            lines.append(f"<li><code>{component}</code> has {sites:,} unresolved calls "
+                         f"and {callbacks:,} unresolved callbacks.</li>")
     if summary["status"] == "not_run":
-        lines.append("- Local review was not run.")
+        lines.append("<li>Local review was not run.</li>")
     else:
         index = link("Local review", summary["index"])
         pending = summary["pending_queries"]
         if pending:
             queries = "query" if pending == 1 else "queries"
-            lines.append(f"- {index} has {pending} pending {queries}.")
+            lines.append(f"<li>{index} has {pending} pending {queries}. Diagnostics are in the evidence JSON.</li>")
         else:
-            lines.append(f"- {index} completed.")
-    skipped = summary.get("skipped_model_requests", [])
-    if skipped:
-        lines.extend(["", "## Model request errors", ""])
-        for request in skipped:
-            lines.append(f"- **Request {request['request']}**")
-            by_error = defaultdict(list)
-            for window in request["skipped_windows"]:
-                label = f"{window['component']} · {window['read_id']} · window {window['window']}"
-                by_error[window["diagnostic"]].append(link(code(label), window["artifact"]))
-            for error, windows in by_error.items():
-                lines.append(f"  - {code(error)}. Skipped {', '.join(windows)}.")
-    return "\n".join(lines).rstrip() + "\n"
+            lines.append(f"<li>{index} completed.</li>")
+    lines.append("</ul></section></main></body></html>")
+    return "\n".join(lines) + "\n"
 
 
 def run(folder, out, index_path=None, expected_hash=None):
     artifact = assemble(folder, out, index_path, expected_hash)
-    markdown = render(artifact)
+    html = render(artifact)
     out.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with NamedTemporaryFile(dir=out, mode="w", encoding="utf-8", delete=False) as stream:
             temporary = Path(stream.name)
-            stream.write(markdown)
+            stream.write(html)
         review.save(out / "intent-usage.json", artifact)
-        temporary.replace(out / "report.md")
+        return temporary.replace(out / REPORT_FILENAME)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

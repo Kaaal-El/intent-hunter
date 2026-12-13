@@ -9,14 +9,11 @@ import stat
 import sys
 
 from . import __version__
-from . import components, dex, graph, progress, report, review
+from . import checkpoint, components, dex, graph, progress, report, review
 from .intake import IntakeError, inventory, sha256
 
 
-STAGES = (
-    "intake", "manifest", "dex_index", "call_graph", "input_discovery",
-    "value_flow", "local_review", "report",
-)
+STAGES = checkpoint.STAGES
 
 
 def write_json(path, data):
@@ -30,6 +27,10 @@ def file_state(info):
 
 
 def record_stage(run_path, record, stage, status):
+    if status == "passed" and "checkpoint" in record:
+        record["checkpoint"]["artifacts"][stage] = checkpoint.artifact_hashes(
+            run_path.parent, stage, record["apk"]["sha256"],
+        )
     record["stages"][stage] = status
     write_json(run_path, record)
     progress.stage(stage, status)
@@ -44,132 +45,198 @@ def fail(run_path, record, stage, code, error):
     return 1
 
 
-def run(apk, out, args):
-    out.mkdir(parents=True)
-    run_path = out / "run.json"
-    record = {
-        "schema_version": 1,
-        "apk": {"name": apk.name, "sha256": None},
-        "tools": {"intent_hunter": __version__, "python": platform.python_version()},
-        "stages": dict.fromkeys(STAGES, "pending"),
-        "diagnostics": [],
-    }
-    record_stage(run_path, record, "intake", "running")
-    try:
-        if not stat.S_ISREG(apk.stat().st_mode):
-            raise IntakeError("invalid_input", "APK path must refer to a regular file")
-        with apk.open("rb") as stream:
-            original = file_state(os.fstat(stream.fileno()))
-            record["apk"]["sha256"] = sha256(stream, size=original[2])
+def apk_identity(apk, *, intake_record=None):
+    if not stat.S_ISREG(apk.stat().st_mode):
+        raise IntakeError("invalid_input", "APK path must refer to a regular file")
+    with apk.open("rb") as stream:
+        original = file_state(os.fstat(stream.fileno()))
+        digest = sha256(stream, size=original[2])
+        dex_files = None
+        if intake_record is not None:
+            if intake_record["sha256"] not in (None, digest):
+                raise IntakeError("input_changed", "APK changed since the saved run")
+            intake_record["sha256"] = digest
             stream.seek(0)
             dex_files = inventory(stream)
-            if original != file_state(os.fstat(stream.fileno())):
-                raise IntakeError("input_changed", "APK changed during intake")
-    except (IntakeError, OSError) as error:
-        code = error.code if isinstance(error, IntakeError) else "input_io"
-        return fail(run_path, record, "intake", code, error)
+        if original != file_state(os.fstat(stream.fileno())):
+            raise IntakeError("input_changed", "APK changed while verifying its identity")
+    return original, digest, dex_files
 
+
+def has_saved_run(out):
+    return out is not None and (out / "run.json").is_file()
+
+
+def run(apk, out, args):
+    resume = args.command == "run" and (getattr(args, "resume", False) or has_saved_run(out))
+    if not resume:
+        out.mkdir(parents=True)
+    with checkpoint.locked(out):
+        run_path = out / "run.json"
+        original = None
+        if resume:
+            record = checkpoint.load(out)
+            saved_apk = record.get("checkpoint", {}).get("apk_path")
+            if apk is None:
+                if not saved_apk:
+                    raise ValueError("Pass the original APK path when resuming this older run")
+                apk = Path(saved_apk)
+            try:
+                original, digest, _ = apk_identity(apk)
+            except IntakeError as error:
+                raise ValueError(str(error)) from error
+            expected = record["apk"]["sha256"]
+            if expected is not None and digest != expected:
+                raise ValueError("APK SHA-256 differs from the saved run")
+            if expected is None and apk.name != record["apk"]["name"]:
+                raise ValueError("Pass the original APK when resuming a run interrupted before intake")
+            saved_options = checkpoint.restore_options(out, record, args)
+            requested = checkpoint.options(args)
+            start, preserved = checkpoint.first_unfinished(
+                out, record, saved_options, requested, args.through.replace("-", "_"),
+            )
+            if start is not None:
+                invalid = STAGES[STAGES.index(start):]
+                record["stages"].update(dict.fromkeys(invalid, "pending"))
+                record["diagnostics"] = [item for item in record["diagnostics"] if item["stage"] not in invalid]
+                record["checkpoint"] = {"version": 1, "apk_path": str(apk.resolve()),
+                                        "options": requested, "artifacts": preserved}
+                write_json(run_path, record)
+                progress.log(f"  Resuming at {start.replace('_', '-')}")
+            else:
+                progress.log("  Requested stages are already complete")
+        else:
+            record = {
+                "schema_version": 1,
+                "apk": {"name": apk.name, "sha256": None},
+                "tools": {"intent_hunter": __version__, "python": platform.python_version()},
+                "stages": dict.fromkeys(STAGES, "pending"),
+                "diagnostics": [],
+            }
+            if args.command == "run":
+                record["checkpoint"] = {"version": 1, "apk_path": str(apk.resolve()),
+                                        "options": checkpoint.options(args), "artifacts": {}}
+        try:
+            return run_pipeline(apk, out, args, record, original)
+        except KeyboardInterrupt:
+            for stage, status in record["stages"].items():
+                if status == "running":
+                    record["diagnostics"].append({"stage": stage, "code": f"{stage}_interrupted",
+                                                  "message": "Interrupted during execution"})
+                    record_stage(run_path, record, stage, "interrupted")
+                    break
+            return 130
+
+
+def run_pipeline(apk, out, args, record, original):
+    run_path = out / "run.json"
     apk_inventory = out / "apk-inventory.json"
-    write_json(apk_inventory, {
-        "schema_version": 1,
-        "apk_sha256": record["apk"]["sha256"],
-        "dex_files": dex_files,
-    })
-    record_stage(run_path, record, "intake", "passed")
+    index_path = out / "dex-index.json"
+    graph_path = out / "call-graph.json"
+    input_reads = out / "input-reads.json"
+    runtime = None
+
+    if record["stages"]["intake"] != "passed":
+        record_stage(run_path, record, "intake", "running")
+        try:
+            original, digest, dex_files = apk_identity(apk, intake_record=record["apk"])
+        except (IntakeError, OSError) as error:
+            code = error.code if isinstance(error, IntakeError) else "intake_io"
+            return fail(run_path, record, "intake", code, error)
+        write_json(apk_inventory, {"schema_version": 1, "apk_sha256": digest, "dex_files": dex_files})
+        record_stage(run_path, record, "intake", "passed")
     if args.command == "intake":
         return 0
 
     if args.command != "dex-index":
-        status = manifest(apk, out, original, run_path, record, args)
-        if status or args.command == "manifest" or args.through == "manifest":
-            return status
+        if record["stages"]["manifest"] != "passed":
+            status = manifest(apk, out, original, run_path, record, args)
+            if status:
+                return status
+        if args.command == "manifest" or args.through == "manifest":
+            return 0
 
-    record_stage(run_path, record, "dex_index", "running")
-    try:
-        runtime = dex.runtime(args.jadx_jar)
-        record["tools"].update(dex.versions(runtime, jvm_timeout(args)))
-        if original != file_state(apk.stat()):
-            raise dex.DexError("input_changed", "APK changed before DEX indexing")
-        index_path = out / "dex-index.json"
-        dex.write_artifact(runtime, "index", index_path, apk, apk_inventory, timeout=jvm_timeout(args))
-        if original != file_state(apk.stat()):
-            index_path.unlink()
-            raise dex.DexError("input_changed", "APK changed during DEX indexing")
-        if args.command == "run":
-            dex.write_artifact(runtime, "roots", out / "activity-roots.json",
-                               index_path, out / "component-inventory.json", callbacks=args.callback,
+    if record["stages"]["dex_index"] != "passed":
+        record_stage(run_path, record, "dex_index", "running")
+        try:
+            runtime = dex.runtime(args.jadx_jar)
+            record["tools"].update(dex.versions(runtime, jvm_timeout(args)))
+            write_apk_artifact(runtime, "index", index_path, apk, original, apk_inventory,
                                timeout=jvm_timeout(args))
-    except (dex.DexError, OSError) as error:
-        code = error.code if isinstance(error, dex.DexError) else "dex_index_io"
-        return fail(run_path, record, "dex_index", code, error)
-    record_stage(run_path, record, "dex_index", "passed")
+            if args.command == "run":
+                dex.write_artifact(runtime, "roots", out / "activity-roots.json",
+                                   index_path, out / "component-inventory.json", callbacks=args.callback,
+                                   timeout=jvm_timeout(args))
+        except (dex.DexError, OSError) as error:
+            code = error.code if isinstance(error, dex.DexError) else "dex_index_io"
+            return fail(run_path, record, "dex_index", code, error)
+        record_stage(run_path, record, "dex_index", "passed")
     if args.command != "run" or args.through == "dex-index":
         return 0
 
-    record_stage(run_path, record, "call_graph", "running")
-    try:
-        dispatch_path = out / "dispatch.json"
-        dex.write_artifact(runtime, "dispatch", dispatch_path, index_path, timeout=jvm_timeout(args))
-        artifact = graph.build(dispatch_path, out / "activity-roots.json", out / "component-inventory.json")
-        write_json(out / "call-graph.json", artifact)
-        if artifact["traversal_status"] == "interrupted":
-            return fail(run_path, record, "call_graph", "traversal_interrupted", "Call graph traversal interrupted")
-    except (dex.DexError, graph.GraphError, OSError) as error:
-        code = error.code if isinstance(error, dex.DexError) else "call_graph_error"
-        return fail(run_path, record, "call_graph", code, error)
-    except KeyboardInterrupt:
-        return fail(run_path, record, "call_graph", "call_graph_interrupted", "Call graph stage interrupted")
-    record_stage(run_path, record, "call_graph", "passed")
+    if record["stages"]["call_graph"] != "passed":
+        record_stage(run_path, record, "call_graph", "running")
+        try:
+            runtime = runtime or dex.runtime(args.jadx_jar)
+            dispatch_path = out / "dispatch.json"
+            dex.write_artifact(runtime, "dispatch", dispatch_path, index_path, timeout=jvm_timeout(args))
+            artifact = graph.build(dispatch_path, out / "activity-roots.json", out / "component-inventory.json")
+            write_json(graph_path, artifact)
+            if artifact["traversal_status"] == "interrupted":
+                raise KeyboardInterrupt
+        except (dex.DexError, graph.GraphError, OSError) as error:
+            code = error.code if isinstance(error, dex.DexError) else "call_graph_error"
+            return fail(run_path, record, "call_graph", code, error)
+        record_stage(run_path, record, "call_graph", "passed")
     if args.through == "call-graph":
         return 0
 
-    graph_path = out / "call-graph.json"
-    input_reads = out / "input-reads.json"
-    selected_activities = ()
     for stage, agent, path, inputs in (
         ("input_discovery", "inputs", input_reads, (graph_path,)),
         ("value_flow", "value-flow", out / "value-flow.json", (graph_path, input_reads)),
     ):
-        if stage == "value_flow":
+        if record["stages"][stage] != "passed":
+            selected = ()
+            if stage == "value_flow":
+                try:
+                    selected = select_activities(graph_path, args.activity)
+                except ValueError as error:
+                    return fail(run_path, record, stage, "activity_selection", error)
+                record["checkpoint"]["options"]["activity"] = list(selected) or None
+            record_stage(run_path, record, stage, "running")
             try:
-                selected_activities = select_activities(graph_path, args.activity)
-            except ValueError as error:
-                return fail(run_path, record, stage, "activity_selection", error)
-        record_stage(run_path, record, stage, "running")
-        try:
-            selected = selected_activities if stage == "value_flow" else ()
-            write_apk_artifact(runtime, agent, path, apk, original, apk_inventory, *inputs,
-                               callbacks=selected, timeout=jvm_timeout(args))
-        except (dex.DexError, OSError) as error:
-            code = error.code if isinstance(error, dex.DexError) else f"{stage}_io"
-            return fail(run_path, record, stage, code, error)
-        except KeyboardInterrupt:
-            return fail(run_path, record, stage, f"{stage}_interrupted", f"{stage} interrupted")
-        record_stage(run_path, record, stage, "passed")
+                runtime = runtime or dex.runtime(args.jadx_jar)
+                write_apk_artifact(runtime, agent, path, apk, original, apk_inventory, *inputs,
+                                   callbacks=selected, timeout=jvm_timeout(args))
+            except (dex.DexError, OSError) as error:
+                code = error.code if isinstance(error, dex.DexError) else f"{stage}_io"
+                return fail(run_path, record, stage, code, error)
+            record_stage(run_path, record, stage, "passed")
         if args.through == stage.replace("_", "-"):
             return 0
-    record_stage(run_path, record, "local_review", "running")
-    try:
-        artifact = run_review(out, args, expected_hash=record["apk"]["sha256"])
-    except (review.ReviewError, OSError) as error:
-        return fail(run_path, record, "local_review", "local_review_error", error)
-    except KeyboardInterrupt:
-        return fail(run_path, record, "local_review", "local_review_interrupted", "Local review interrupted")
-    record["tools"]["local_model"] = artifact["model"]
-    if artifact["status"] == "pending":
-        record["diagnostics"].append({"stage": "local_review", "code": "review_pending",
-                                      "message": "See local-review/index.json for pending queries"})
-    record_stage(run_path, record, "local_review", artifact["status"])
-    if args.through == "report":
-        record_stage(run_path, record, "report", "running")
+
+    if record["stages"]["local_review"] != "passed":
+        record_stage(run_path, record, "local_review", "running")
         try:
-            report.run(out, out, out / "local-review/index.json", record["apk"]["sha256"])
-        except (report.ReportError, OSError) as error:
-            return fail(run_path, record, "report", "report_error", error)
-        except KeyboardInterrupt:
-            return fail(run_path, record, "report", "report_interrupted", "Report assembly interrupted")
-        record_stage(run_path, record, "report", "passed")
-    return 0 if artifact["status"] == "passed" else 1
+            artifact = run_review(out, args, expected_hash=record["apk"]["sha256"])
+        except (review.ReviewError, OSError) as error:
+            return fail(run_path, record, "local_review", "local_review_error", error)
+        record["tools"]["local_model"] = artifact["model"]
+        if artifact["status"] == "pending":
+            record["diagnostics"].append({"stage": "local_review", "code": "review_pending",
+                                          "message": "See local-review/index.json for pending queries"})
+        record_stage(run_path, record, "local_review", artifact["status"])
+    if args.through == "report":
+        result_path = out / report.REPORT_FILENAME
+        if record["stages"]["report"] != "passed":
+            record_stage(run_path, record, "report", "running")
+            try:
+                result_path = report.run(out, out, out / "local-review/index.json", record["apk"]["sha256"])
+            except (report.ReportError, OSError) as error:
+                return fail(run_path, record, "report", "report_error", error)
+            record_stage(run_path, record, "report", "passed")
+        print(f"Report: {result_path.resolve()}")
+    return 0 if record["stages"]["local_review"] == "passed" else 1
 
 
 def run_review(folder, args, questions=tuple(review.QUESTIONS), expected_hash=None):
@@ -278,6 +345,8 @@ def ask_apk():
 def interactive_run():
     apk = ask_apk()
     out = Path(prompt("Output folder"))
+    if has_saved_run(out):
+        return ["run", str(apk), "--out", str(out)]
     server, model = choose_model(review.SERVER)
     return ["run", str(apk), "--out", str(out), "--through", "report",
             "--model-server", server, "--model", model]
@@ -353,13 +422,15 @@ def main():
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("apk", type=Path, nargs="?" if name == "run" else None)
-        command.add_argument("--out", type=Path, required=name != "run", help="new output directory")
+        command.add_argument("--out", type=Path, required=name != "run",
+                             help="output directory, reusable for resume" if name == "run" else "new output directory")
         if name in ("run", "manifest"):
             command.add_argument("--apkanalyzer", type=Path, help="path to SDK apkanalyzer")
         if name in ("run", "dex-index"):
             command.add_argument("--jadx-jar", type=Path, help="path to the JADX distribution JAR")
             add_jvm_options(command)
         if name == "run":
+            command.add_argument("--resume", action="store_true", help="continue the existing run in --out")
             command.add_argument("--through",
                                  choices=("manifest", "dex-index", "call-graph", "input-discovery",
                                           "value-flow", "local-review", "report"),
@@ -428,19 +499,35 @@ def main():
     elif raw[0] not in commands.choices and raw[0] not in ("-h", "--help", "--version"):
         raw = ["run", *raw]
     args = parser.parse_args(raw)
+    if args.command == "run":
+        if sys.stdin.isatty() and args.out is None:
+            if not args.resume:
+                args.apk = args.apk or ask_apk()
+            args.out = Path(prompt("Output folder"))
+        args.resume = args.resume or has_saved_run(args.out)
+        if sys.stdin.isatty() and not args.resume:
+            args.apk = args.apk or ask_apk()
+        if args.out is None or (args.apk is None and not args.resume):
+            parser.error("run requires --out and an APK path or a saved run")
+    if args.command == "run" and args.resume:
+        args.explicit_options = set()
+        for token in raw:
+            if token == "--":
+                break
+            if token.startswith("--"):
+                flag = token[2:].split("=", 1)[0].replace("-", "_")
+                matches = [name for name in checkpoint.OPTIONS if name.startswith(flag)]
+                args.explicit_options.add(matches[0] if len(matches) == 1 else flag)
     if hasattr(args, "model_server"):
         args.model_server = args.model_server or review.SERVER
         args.model = args.model or review.MODEL
-    if args.command == "run" and sys.stdin.isatty():
-        args.apk = args.apk or ask_apk()
-        args.out = args.out or Path(prompt("Output folder"))
     if (not guided and args.command == "run" and args.through in ("local-review", "report")
-            and sys.stdin.isatty()):
+            and not args.resume and sys.stdin.isatty()):
         with progress.console(sys.stderr):
             args.model_server, _ = model_choices(args.model_server)
             if "--model" not in raw:
                 args.model_server, args.model = choose_model(args.model_server)
-    if args.command in ("run", "activity-roots"):
+    if args.command == "activity-roots" or (args.command == "run" and not args.resume):
         args.callback = tuple(dict.fromkeys(args.callback or dex.CALLBACKS))
     with progress.console(sys.stderr):
         return execute(args)
@@ -452,8 +539,15 @@ def execute(args):
         if pipeline:
             return run(args.apk, args.out, args)
         progress.stage(args.command, "running")
-        status = standalone(args)
+        if args.command in {"report", "local-review", "usage-review", "behavior-review"}:
+            args.out.mkdir(parents=True, exist_ok=True)
+            with checkpoint.locked(args.out):
+                status = standalone(args)
+        else:
+            status = standalone(args)
         progress.stage(args.command, status)
+        if args.command == "report" and status == "passed":
+            print(f"Report: {(args.out / report.REPORT_FILENAME).resolve()}")
         if status == "pending":
             index = "index.json" if args.command == "local-review" else f"{args.command.split('-')[0]}-index.json"
             print(f"See local-review/{index} for pending queries", file=sys.stderr)

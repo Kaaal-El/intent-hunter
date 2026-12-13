@@ -25,7 +25,23 @@
         "input_discovery", "value_flow", "local_review", "report"
       ],
       "additionalProperties": {
-        "enum": ["pending", "running", "passed", "failed", "blocked"]
+        "enum": ["pending", "running", "passed", "failed", "blocked", "interrupted"]
+      }
+    },
+    "checkpoint": {
+      "type": "object",
+      "required": ["version", "apk_path", "options", "artifacts"],
+      "properties": {
+        "version": {"const": 1},
+        "apk_path": {"type": "string"},
+        "options": {"type": "object"},
+        "artifacts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        }
       }
     },
     "diagnostics": {

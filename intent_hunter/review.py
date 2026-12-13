@@ -693,6 +693,7 @@ class ReviewBatches:
         self.requests = 0
         self.total = 0
         self.completed = 0
+        self.reused = 0
 
     def cache_path(self, signature):
         return self.folder / "cache" / f"{signature}.json"
@@ -709,11 +710,13 @@ class ReviewBatches:
         allowed = referenced_ids(packet)
         existing = saved_result(self.folder / destination[1], signature, "behavior", allowed)
         if existing is not None:
-            finish_window(self.folder, destination, existing, write=False)
+            finish_window(self.folder, destination, existing)
+            self.reused += 1
             return
         existing = saved_result(self.cache_path(signature), signature, "behavior", allowed)
         if existing is not None:
             finish_window(self.folder, destination, existing)
+            self.reused += 1
             return
         if signature in self.jobs:
             self.jobs[signature].append(job)
@@ -863,5 +866,7 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
     save(review_dir / index_name(questions), artifact)
     progress.update("Review graphs processed", chain_number, chain_number, final=True)
     progress.log(f"  Review graphs {chain_number} · windows {len(jobs)} · model windows {artifact['model_window_count']}")
+    if batches.reused:
+        progress.log(f"  Reused {batches.reused} completed model windows")
     progress.log(f"  Model batches {batches.total} · requests submitted {batches.requests}")
     return artifact

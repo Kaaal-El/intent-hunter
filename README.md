@@ -37,7 +37,19 @@ Pass the APK and any pipeline options directly. The explicit `run` command also 
 intent-hunter path/to/app.apk --out runs/app
 ```
 
-Read `<output-folder>/report.md` for input paths, consumer calls, local model observations, and coverage gaps. `intent-usage.json` contains the linked evidence and full method signatures.
+Open the printed `report.html` path for a call tree per incoming Intent read. The tree expands app calls that carry the tracked value and highlights input reads, WebView destinations, and unresolved evidence. `intent-usage.json` contains full evidence, coverage gaps, and local model observations.
+
+## Resume a run
+
+Run the same command with the same output directory. Intent Hunter resumes automatically when it finds a saved run.
+
+```sh
+intent-hunter path/to/app.apk --out runs/app
+```
+
+Resume verifies the APK and completed stage files, then starts at the first unfinished stage. It restores the saved analysis options and reuses completed model windows. A request interrupted before its result was saved is retried. If a stage file is missing or changed, resume rebuilds that stage and its dependents.
+
+You can omit the APK path when the run saved it (`intent-hunter --out runs/app`). The `--resume` flag still works and requires an existing saved run. For older runs, supply the original APK and any custom settings the run did not save.
 
 ## Setup
 
@@ -87,4 +99,4 @@ If the server is unavailable during a scripted run, analysis and report generati
 | 5 · Inputs | Finds Intent and Bundle reads. | `input-reads.json` |
 | 6 · Flow | Traces values to downstream uses. | `value-flow.json` |
 | 7 · Review | Adds optional local-model analysis. | `local-review/` |
-| 8 · Report | Renders readable findings. | `intent-usage.json`, `report.md` |
+| 8 · Report | Renders readable findings. | `intent-usage.json`, `report.html` |

@@ -766,8 +766,7 @@ class InputDiscovery {
                     }
                 }
             }
-            String literal = op.opcode() == Opcode.CONST_STRING ? insn.getIndexAsString() : null;
-            instructions.add(new Instruction(op, literal, call));
+            instructions.add(new Instruction(op, op.stringLiteral(), call));
         });
         if (!remaining.isEmpty()) {
             throw new IllegalArgumentException("Call graph edges absent from DEX for " + method);
@@ -958,7 +957,7 @@ class InputDiscovery {
 
 class DexCode {
     record Op(Opcode opcode, String mnemonic, int offset, int fileOffset, int raw,
-              int[] regs, int target, int[] cases) {
+              int[] regs, int target, int[] cases, String stringLiteral) {
         static Op read(InsnData insn) {
             int[] regs = new int[Math.max(0, insn.getRegsCount())];
             for (int index = 0; index < regs.length; index++) {
@@ -967,7 +966,8 @@ class DexCode {
             int[] cases = insn.getPayload() instanceof ISwitchPayload payload
                     ? payload.getTargets() : null;
             return new Op(insn.getOpcode(), insn.getOpcodeMnemonic(), insn.getOffset(),
-                    insn.getFileOffset(), insn.getRawOpcodeUnit() & 0xff, regs, insn.getTarget(), cases);
+                    insn.getFileOffset(), insn.getRawOpcodeUnit() & 0xff, regs, insn.getTarget(), cases,
+                    insn.getOpcode() == Opcode.CONST_STRING ? insn.getIndexAsString() : null);
         }
 
         boolean invoke() {
@@ -1066,6 +1066,12 @@ class ValueFlow {
     private static final int RESULT = -1;
     private static final int EXCEPTION = -2;
     private static final int STATIC = 0x8;
+    private static final String QUERY_PARAMETER = "Landroid/net/Uri;->getQueryParameter(Ljava/lang/String;)Ljava/lang/String;";
+    private static final Set<String> WEBVIEW_DESTINATIONS = Set.of(
+            "Landroid/webkit/WebView;->loadUrl(Ljava/lang/String;)V",
+            "Landroid/webkit/WebView;->loadUrl(Ljava/lang/String;Ljava/util/Map;)V",
+            "Landroid/webkit/WebView;->postUrl(Ljava/lang/String;[B)V",
+            "Landroid/webkit/WebView;->evaluateJavascript(Ljava/lang/String;Landroid/webkit/ValueCallback;)V");
     private static final Set<String> MODELED_CALLS = Set.of(
             "Ljava/lang/String;->trim()Ljava/lang/String;",
             "Ljava/lang/String;->strip()Ljava/lang/String;",
@@ -1137,8 +1143,10 @@ class ValueFlow {
     record Coverage(String component, List<String> entry_method_ids, int reachable_methods,
                     int mapped_call_sites, List<String> unresolved_edge_ids,
                     List<DexStage.Callback> unresolved_callbacks) {}
+    record Guard(String edge_id, boolean outcome) {}
+    record ReportCall(String query_parameter, List<Guard> guards) {}
     record Artifact(int schema_version, String apk_sha256, String scope, List<Trace> traces, List<Evidence> evidence,
-                    List<Coverage> root_coverage, List<String> limitations) {}
+                    List<Coverage> root_coverage, List<String> limitations, Map<String, ReportCall> report_calls) {}
 
     private final JsonObject inventory;
     private final Graph graph;
@@ -1676,13 +1684,17 @@ class ValueFlow {
         int register = op.regs()[0];
         assign(state, register, value);
         // Wide values are represented at the first register of their pair.
-        if (op.mnemonic().contains("-wide")
+        if (writesWide(op)) {
+            state.remove(register + 1);
+        }
+    }
+
+    private static boolean writesWide(DexCode.Op op) {
+        return op.mnemonic().contains("-wide")
                 || op.mnemonic().endsWith("-to-long") || op.mnemonic().endsWith("-to-double")
                 || op.raw() == 0x7d || op.raw() == 0x7e || op.raw() == 0x80
                 || (op.raw() >= 0x9b && op.raw() <= 0xa5) || (op.raw() >= 0xab && op.raw() <= 0xaf)
-                || (op.raw() >= 0xbb && op.raw() <= 0xc5) || (op.raw() >= 0xcb && op.raw() <= 0xcf)) {
-            state.remove(register + 1);
-        }
+                || (op.raw() >= 0xbb && op.raw() <= 0xc5) || (op.raw() >= 0xcb && op.raw() <= 0xcf);
     }
 
     private Field resolve(Field reference) {
@@ -1960,7 +1972,127 @@ class ValueFlow {
                 "Independent lifecycle callbacks are analyzed from the foreground activity state. "
                         + "Repeated or framework-managed callback sequences can hide paths.",
                 "Opaque calls, unmodeled Intent copies and container writes, and interprocedural exceptions "
-                        + "can stop propagation."));
+                        + "can stop propagation."), reportCalls(evidence.values()));
+    }
+
+    private Map<String, ReportCall> reportCalls(Iterable<Evidence> evidence) {
+        var result = new LinkedHashMap<String, ReportCall>();
+        var byMethod = new LinkedHashMap<String, Set<String>>();
+        for (var row : evidence) {
+            if (row.edge_id() != null && row.target() != null
+                    && (QUERY_PARAMETER.equals(row.target()) || WEBVIEW_DESTINATIONS.contains(row.target()))) {
+                byMethod.computeIfAbsent(row.method_id(), ignored -> new LinkedHashSet<>()).add(row.edge_id());
+            }
+        }
+        for (var entry : byMethod.entrySet()) {
+            var method = methods.get(entry.getKey());
+            var paths = new ReportPaths(method);
+            var destinations = entry.getValue().stream().map(id -> edges.get(id).site())
+                    .filter(site -> site.target_method() != null && WEBVIEW_DESTINATIONS.contains(site.target_method()))
+                    .map(DexStage.Invoke::instruction_offset).toList();
+            var guards = paths.guardsFor(destinations);
+            for (String id : entry.getValue()) {
+                var site = edges.get(id).site();
+                int offset = site.instruction_offset();
+                if (QUERY_PARAMETER.equals(site.target_method())) {
+                    var op = method.ops().get(method.control().index(offset));
+                    if (op.regs().length == 2 && !op.mnemonic().startsWith("invoke-static")) {
+                        String key = paths.literalBefore(offset, op.regs()[1]);
+                        if (key != null) result.put(id, new ReportCall(key, List.of()));
+                    }
+                } else if (guards.containsKey(offset)) {
+                    result.put(id, new ReportCall(null, guards.get(offset)));
+                }
+            }
+        }
+        return result;
+    }
+
+    private class ReportPaths {
+        private final Method method;
+        private final Map<Integer, Set<Integer>> predecessors = new HashMap<>();
+
+        ReportPaths(Method method) {
+            this.method = method;
+            for (var op : method.ops()) {
+                for (int next : method.control().normal(op.offset())) {
+                    predecessors.computeIfAbsent(next, ignored -> new HashSet<>()).add(op.offset());
+                }
+                for (int next : method.control().exceptional(op.offset())) {
+                    // A handler sees the pre-instruction register state.
+                    predecessors.computeIfAbsent(next, ignored -> new HashSet<>()).add(-1);
+                }
+            }
+        }
+
+        private int previous(int offset) {
+            var incoming = predecessors.getOrDefault(offset, Set.of());
+            return offset != method.ops().get(0).offset() && incoming.size() == 1 ? incoming.iterator().next() : -1;
+        }
+
+        String literalBefore(int offset, int register) {
+            var visited = new HashSet<Integer>();
+            while (visited.add(offset) && (offset = previous(offset)) >= 0) {
+                var op = method.ops().get(method.control().index(offset));
+                if (op.opcode() == Opcode.UNKNOWN) return null;
+                if (op.regs().length == 0 || !DexCode.writesRegister(op.raw())) continue;
+                if (writesWide(op) && op.regs()[0] + 1 == register) return null;
+                if (op.regs()[0] != register) continue;
+                if (op.opcode() == Opcode.MOVE || op.opcode() == Opcode.MOVE_OBJECT) {
+                    register = op.regs()[1];
+                    continue;
+                }
+                return op.stringLiteral();
+            }
+            return null;
+        }
+
+        Map<Integer, List<Guard>> guardsFor(List<Integer> destinations) {
+            if (destinations.isEmpty() || method.ops().stream().anyMatch(op -> op.opcode() == Opcode.UNKNOWN)) {
+                return Map.of();
+            }
+            var guards = new HashMap<Integer, List<Guard>>();
+            for (var branch : method.ops()) {
+                boolean takenMeansTrue = branch.mnemonic().equals("if-nez");
+                if (!takenMeansTrue && !branch.mnemonic().equals("if-eqz")) continue;
+                int moveOffset = previous(branch.offset());
+                if (moveOffset < 0) continue;
+                var move = method.ops().get(method.control().index(moveOffset));
+                if (move.raw() != 0x0a || move.regs()[0] != branch.regs()[0]) continue;
+                var invoke = sites.getOrDefault(method.index().id(), Map.of()).get(previous(moveOffset));
+                if (invoke == null || invoke.site().target_method() == null
+                        || !invoke.site().target_method().endsWith(")Z")
+                        || invoke.site().opcode().startsWith("invoke-polymorphic")) continue;
+                var successors = method.control().normal(branch.offset());
+                if (successors.size() != 2) continue;
+                var bypassing = reachable(method.ops().get(0).offset(), branch.offset());
+                if (destinations.stream().allMatch(bypassing::contains)) continue;
+                // Compare the two arms before any later evaluation of the same predicate.
+                var taken = reachable(successors.get(0), branch.offset());
+                var fallthrough = reachable(successors.get(1), branch.offset());
+                for (int destination : destinations) {
+                    boolean reachedOnTaken = taken.contains(destination);
+                    if (!bypassing.contains(destination) && reachedOnTaken != fallthrough.contains(destination)) {
+                        guards.computeIfAbsent(destination, ignored -> new ArrayList<>())
+                                .add(new Guard(invoke.id(), reachedOnTaken == takenMeansTrue));
+                    }
+                }
+            }
+            return guards;
+        }
+
+        private Set<Integer> reachable(int start, int stop) {
+            var found = new HashSet<Integer>();
+            var pending = new ArrayDeque<Integer>();
+            pending.add(start);
+            while (!pending.isEmpty()) {
+                int offset = pending.removeFirst();
+                if (offset == stop || !found.add(offset)) continue;
+                pending.addAll(method.control().normal(offset));
+                pending.addAll(method.control().exceptional(offset));
+            }
+            return found;
+        }
     }
 
     private void analyzeEntries(Root root, Map<LocatedUse, Evidence> evidence,

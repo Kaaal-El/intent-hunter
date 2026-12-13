@@ -23,6 +23,10 @@ A local CLI runs one agent per task in dependency order. Each agent is individua
 
 ### CLI progress and stage logs
 
+- [x] **Automatic resume.** Both pipeline command forms resume when the output directory contains a saved run. The CLI restores saved options and skips model selection for resumed runs. Verified a SIGINT during mock inference without the resume flag, reuse of the saved window and batch settings, reopening by output path alone, and rejection of a different APK without changing the run record. Seven unit tests passed.
+
+- [x] **Resume interrupted runs.** The CLI restores saved options, verifies the APK and stage artifacts, and resumes at the first unfinished or invalid stage. The SDK fixture skipped Stages 1–5 on resume. A SIGINT during mock inference reused the first saved response and retried the in-flight request. Verified recovery after changing static, review, and report outputs, rejection of a different APK without changing the run record, adoption of a legacy pending run, writer exclusion, and terminal report paths. Six unit tests passed. Model interruption used a test double because this session could not bind a loopback listener.
+
 - [x] Make `run` the default when the CLI receives an APK path or pipeline options. Python 3.9 CLI checks verified identical arguments for both forms, the default report endpoint, guided prompts, standalone routing, help, and version. Both forms produced byte-identical intake and manifest artifacts for the multidex fixture using an `apkanalyzer` test double. The full suite was unavailable in this checkout. The sandbox left empty ignored scratch directories.
 
 - [x] Fixed Stage 7 model window counts. The original timeout check paused the bar at 4/6. The request failure handling verified below supersedes that pause behavior.
@@ -126,6 +130,17 @@ Stage 5 currently tracks receiver origin within each method, so a helper paramet
 
 ### 8. Report and end-to-end verification
 
+- [x] **HTML report and terminal path.** Stage 8 writes a self-contained `report.html` and prints its absolute path in both CLI routes. The compiled APK completed Stage 8 with pending model review. The standalone replay reproduced the HTML and JSON byte for byte. Verified HTML classes, escaped text, relative evidence links, output paths containing spaces, and light and dark highlight contrast. Chrome and Firefox exited during headless screenshot checks.
+- [x] **Show verified input field names.** Recover a literal query key through unambiguous DEX definitions. The compiled fixture displayed a literal containing HTML-sensitive characters and retained the typed signature for both a dynamic key and a key assigned on conflicting paths.
+- [x] **Show destination argument roles and guards.** Label tracked WebView argument roles inline. The compiled fixture verified a Boolean guard's true and false outcomes and kept the guard unverified when the two arms rejoined before the call. Guard proofs are limited to directly tested Boolean return values in the same method. Four Python report tests and Java 17 target compilation passed.
+
+- [x] **Intent usage call trees.** Each read shows sibling operations, nested app calls carrying the value, and tracked operand positions. The tree marks alternate dispatch, recursion, shared continuations, and unresolved boundaries. Three focused tests passed for sibling file, WebView, and logging uses, nested handoffs, return-only calls, recursion, dispatch, and display limits. Static and pending fixture reports repeated byte for byte with valid evidence IDs and links. Their JSON matched the previous renderer output byte for byte. Updated the condensed HomeActivity reference.
+
+- [x] **Stacked Intent paths.** Replaced the wide Markdown table with indented entry paths and separate observed-use lists per input. Verified the saved Stage 6 fixture with static evidence and seven pending review queries. Both evidence JSON files matched the prior output byte for byte. Repeat rendering, evidence links, path limits, empty traces, and a 48-column text preview passed. Updated the condensed HomeActivity reference to the same layout.
+
+- [x] **Intent usage summary.** The Markdown groups repeated reads per component and shows entry callbacks, readers, and up to three representative uses per input. It prioritizes recognized destinations and checks, identifies tracked call operands, and links the full JSON. Replayed the selected Stage 6 fixture with no review and with seven pending model queries. Verified evidence links, byte-identical repeat output, JSON parity with the previous assembler, duplicate and unresolved keys, an empty trace, and destination ranking. The fixture Markdown dropped from 136 lines to 26. Condensed the supplied HomeActivity reference into a 12-line summary.
+- [ ] **Replay the HomeActivity reference with its original artifacts.** Only the Markdown was supplied. The matching call graph, input, value-flow, and review files were unavailable.
+
 Status: report assembly and fixture acceptance are complete. The Stage 6 fixture passed report assembly with `qwen/qwen3.5-9b` and with the model unavailable. Both reports reproduced byte for byte from the saved artifacts. Earlier SDK-backed checks covered alias and call references, invalid citation rejection, static-only reports, focused-root coverage, and a multidex fixture with zero reads.
 
 Guided and interactive explicit-run model selection now runs inside the progress console, so the available model list renders before the selection prompt.
@@ -161,12 +176,12 @@ The earlier Stage 6 based whole-APK experiment was removed at the user's request
 | `dispatch.json` | Schema version, APK hash, canonical methods, call-site targets, and unresolved dispatch reasons |
 | `call-graph.json` | Schema version, component inventory, activity roots, method signatures, call-site edges, and unresolved edges |
 | `input-reads.json` | Schema version, APK hash, reachable read sites, getter and key status, receiver origin, and call graph references |
-| `value-flow.json` | Schema version, APK hash, per-root read traces, and evidence for forwarding, consumption, and unresolved boundaries |
+| `value-flow.json` | Per-root read traces, evidence for forwarding and consumption, coverage boundaries, and verified query and guard facts |
 | `local-review/index.json` | Model and per-window query statuses with references to each review result |
 | `local-review/<chain>/chain.json` | Exported root, input read, linked calls, and evidence references |
 | `local-review/<chain>/<window>/<agent>-<request>.json` | One usage or behavior result with citations and validation status |
 | `intent-usage.json` | Schema version, input origins, value-flow evidence, and local AI annotations |
-| `report.md` | Representative activity-to-use paths, behavior explanations, and coverage limits |
+| `report.html` | Color-coded call trees, verified input and guard annotations, and coverage limits |
 
 ## Progress log
 
