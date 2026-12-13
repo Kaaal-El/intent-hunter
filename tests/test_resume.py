@@ -32,13 +32,23 @@ class ResumeTests(unittest.TestCase):
             }
             for stage in ("intake", "manifest", "dex_index"):
                 for name in checkpoint.OUTPUTS[stage]:
-                    (folder / name).write_text(json.dumps({"apk_sha256": apk_hash}))
+                    artifact = {"apk_sha256": apk_hash}
+                    if name == "activity-roots.json":
+                        artifact["excluded_activities"] = []
+                    (folder / name).write_text(json.dumps(artifact))
                 record["checkpoint"]["artifacts"][stage] = checkpoint.artifact_hashes(folder, stage, apk_hash)
                 record["stages"][stage] = "passed"
             record["stages"]["call_graph"] = "interrupted"
             stage, preserved = checkpoint.first_unfinished(folder, record, {}, {})
             self.assertEqual(stage, "call_graph")
             self.assertEqual(tuple(preserved), ("intake", "manifest", "dex_index"))
+            (folder / "activity-roots.json").write_text(json.dumps({"apk_sha256": apk_hash}))
+            record["checkpoint"]["artifacts"]["dex_index"]["activity-roots.json"] = checkpoint.digest(
+                folder / "activity-roots.json"
+            )
+            stage, preserved = checkpoint.first_unfinished(folder, record, {}, {})
+            self.assertEqual(stage, "dex_index")
+            self.assertEqual(tuple(preserved), ("intake", "manifest"))
             (folder / "component-inventory.json").write_text("{}")
             stage, preserved = checkpoint.first_unfinished(folder, record, {}, {})
             self.assertEqual(stage, "manifest")

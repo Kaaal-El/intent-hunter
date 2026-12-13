@@ -814,6 +814,8 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
     if budget <= 0 or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise ReviewError(f"Use a positive prompt byte budget and batch size from 1 to {MAX_BATCH_SIZE}")
     graph, reads, flow = load_inputs(folder, expected_hash)
+    if "excluded_activities" not in graph:
+        raise ReviewError("Rebuild call-graph.json and value-flow.json with the current activity eligibility rules")
     budget = client.prompt_budget(budget)
     review_dir = out / "local-review"
     review_dir.mkdir(parents=True, exist_ok=True)

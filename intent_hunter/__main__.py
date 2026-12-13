@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+from select import select
 import stat
 import sys
 
@@ -14,6 +15,7 @@ from .intake import IntakeError, inventory, sha256
 
 
 STAGES = checkpoint.STAGES
+ACTIVITY_IDLE_SECONDS = 10
 
 
 def write_json(path, data):
@@ -164,9 +166,22 @@ def run_pipeline(apk, out, args, record, original):
             write_apk_artifact(runtime, "index", index_path, apk, original, apk_inventory,
                                timeout=jvm_timeout(args))
             if args.command == "run":
-                dex.write_artifact(runtime, "roots", out / "activity-roots.json",
-                                   index_path, out / "component-inventory.json", callbacks=args.callback,
-                                   timeout=jvm_timeout(args))
+                roots_path = out / "activity-roots.json"
+                components_path = out / "component-inventory.json"
+                dex.write_activity_roots(runtime, roots_path, index_path, components_path, callbacks=args.callback,
+                                         timeout=jvm_timeout(args))
+                component_inventory = graph.read_artifact(components_path)
+                exclusions = {row["component"]: row["reason"]
+                              for row in graph.read_artifact(roots_path)["excluded_activities"]}
+                for row in component_inventory["components"]:
+                    if row["type"] in components.ACTIVITY_TYPES:
+                        reason = components.activity_exclusion(row, component_inventory["warnings"])
+                        row["activity_exclusion"] = reason
+                        row["activity_implementation_exclusion"] = None if reason else exclusions.get(row["name"])
+                write_json(components_path, component_inventory)
+                record["checkpoint"]["artifacts"]["manifest"] = checkpoint.artifact_hashes(
+                    out, "manifest", record["apk"]["sha256"],
+                )
         except (dex.DexError, OSError) as error:
             code = error.code if isinstance(error, dex.DexError) else "dex_index_io"
             return fail(run_path, record, "dex_index", code, error)
@@ -272,34 +287,99 @@ def jvm_timeout(args):
 
 
 def select_activities(call_graph, requested=()):
-    names = tuple(root["component"] for root in
-                  graph.read_artifact(call_graph)["roots"])
+    artifact = graph.read_artifact(call_graph)
+    if "excluded_activities" not in artifact:
+        raise ValueError("Rebuild call-graph.json with the current activity eligibility rules")
+    names = tuple(root["component"] for root in artifact["roots"])
     if requested:
         requested = tuple(name.strip() for item in requested for name in item.split(",") if name.strip())
-        unknown = [name for name in requested if name not in names]
-        if unknown:
-            raise ValueError(f"Unknown exported activity: {unknown[0]}")
+        exclusions = {row["component"]: row["reason"] for row in artifact["excluded_activities"]}
+        for name in requested:
+            if name in exclusions:
+                raise ValueError(f"Activity {name} is ineligible because {exclusions[name]}")
+            if name not in names:
+                raise ValueError(f"Unknown activity: {name}")
         selected = tuple(dict.fromkeys(requested))
         if not selected:
-            raise ValueError("At least one exported activity is required")
+            raise ValueError("At least one activity name is required")
         return selected
-    if not sys.stdin.isatty() or len(names) <= 1:
+    if not names or not sys.stdin.isatty():
         return names
-    progress.log("\n  Exported activities")
+    progress.log("\n  Manifest-eligible activities")
     for index, name in enumerate(names, 1):
         progress.log(f"    {index}) {name}")
     progress.log("    a) All activities")
     while True:
-        choice = prompt("Select activity numbers, comma-separated, or a")
+        choice = activity_choice()
+        if choice is None:
+            progress.log(f"  No keyboard input for {ACTIVITY_IDLE_SECONDS} seconds. Selecting all activities.")
+            return names
         if choice.lower() == "a":
             return names
         try:
-            selected = tuple(names[int(item.strip()) - 1] for item in choice.split(","))
-            if selected and len(set(selected)) == len(selected):
-                return selected
-        except (ValueError, IndexError):
+            numbers = [int(item) for item in choice.split(",")]
+            if len(set(numbers)) == len(numbers) and all(1 <= number <= len(names) for number in numbers):
+                return tuple(names[number - 1] for number in numbers)
+        except ValueError:
             pass
         progress.log("  ! Choose activity numbers or a.")
+
+
+def activity_choice():
+    import termios
+
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    settings = original[:]
+    settings[0] &= ~termios.IXON
+    settings[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
+    settings[6] = original[6][:]
+    settings[6][termios.VMIN] = 1
+    settings[6][termios.VTIME] = 0
+    choice = ""
+    escape = b""
+    echo = sys.stderr.isatty()
+    prompt_text = ("Select activity numbers, comma-separated, or a "
+                   f"(all after {ACTIVITY_IDLE_SECONDS} seconds idle): ")
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, settings)
+        sys.stderr.write(f"\n{prompt_text}")
+        sys.stderr.flush()
+        # Noncanonical input makes edits and navigation visible before Enter.
+        while select([fd], [], [], ACTIVITY_IDLE_SECONDS)[0]:
+            key = os.read(fd, 1)
+            if not key or (key == b"\x04" and not choice):
+                raise EOFError
+            if key in (b"\n", b"\r"):
+                return choice.strip()
+            # Consume terminal escape sequences without adding them to the selection.
+            if key == b"\x1b":
+                escape = key
+                continue
+            if escape == b"\x1b" and key in (b"[", b"O"):
+                escape += key
+                continue
+            if escape in (b"\x1b[", b"\x1bO"):
+                if b"@" <= key <= b"~":
+                    escape = b""
+                continue
+            escape = b""
+            if key in (b"\x08", b"\x7f", original[6][termios.VERASE]):
+                choice = choice[:-1]
+            elif key == b"\x15":
+                choice = ""
+            elif key >= b" ":
+                choice += key.decode("ascii", errors="replace")
+            else:
+                continue
+            if echo:
+                sys.stderr.write(f"\r\x1b[K{prompt_text}{choice}")
+                sys.stderr.flush()
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, original)
+        sys.stderr.write("\n")
+        sys.stderr.flush()
 
 
 def prompt(text):
@@ -437,7 +517,7 @@ def main():
                                  default="report")
             add_review_options(command)
             command.add_argument("--activity", action="append",
-                                 help="exported activity to analyze; repeat or separate names with commas")
+                                 help="eligible activity to analyze; repeat or separate names with commas")
             command.add_argument("--callback", type=dex.callback, action="append",
                                  help="override default lifecycle callbacks, repeatable")
     command = commands.add_parser("components", help="inventory a decoded manifest")
@@ -466,7 +546,7 @@ def main():
         add_jvm_options(command)
         if name == "value-flow":
             command.add_argument("--activity", action="append",
-                                 help="exported activity to analyze; repeat or separate names with commas")
+                                 help="eligible activity to analyze; repeat or separate names with commas")
     command = commands.add_parser("dispatch", help="resolve call sites from a DEX index")
     command.add_argument("dex_index", type=Path)
     command.add_argument("--out", type=Path, required=True, help="new output directory")
@@ -583,9 +663,8 @@ def standalone(args):
     if args.command == "activity-roots":
         runtime = dex.runtime(args.jadx_jar)
         args.out.mkdir(parents=True)
-        dex.write_artifact(runtime, "roots", args.out / "activity-roots.json",
-                           args.dex_index, args.component_inventory, callbacks=args.callback,
-                           timeout=jvm_timeout(args))
+        dex.write_activity_roots(runtime, args.out / "activity-roots.json", args.dex_index,
+                                 args.component_inventory, callbacks=args.callback, timeout=jvm_timeout(args))
         return "passed"
     if args.command == "dispatch":
         runtime = dex.runtime(args.jadx_jar)

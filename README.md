@@ -75,7 +75,9 @@ JVM analysis has no timeout by default for large APKs. Set `--jvm-timeout 3600` 
 
 Local model inference also has no socket timeout by default. Set `--model-timeout 3600` for a one-hour socket timeout.
 
-In a terminal, value flow lists exported activities after input discovery. Choose one or more numbers, or `a` for all. Scripts can select roots directly:
+In a terminal, value flow lists manifest-eligible activities and aliases after input discovery. These must be exported and enabled, have no effective launch permission, and resolve to a concrete DEX implementation. `component-inventory.json` records manifest exclusion reasons and adds DEX exclusion reasons after root resolution. `activity-roots.json` records all root exclusions. Launch on a device still depends on the Android user, device state, and Intent.
+
+Enter one or more numbers, or `a` for all. After 10 seconds without keyboard input, the prompt selects all eligible activities. Typing, deleting, and navigation keys restart the timer. Scripts can select roots directly:
 
 ```sh
 python3 -m intent_hunter app.apk --out runs/app \
@@ -83,6 +85,8 @@ python3 -m intent_hunter app.apk --out runs/app \
 ```
 
 Repeat `--activity` or provide comma-separated activity names. Selection happens after input discovery and before Stage 6 value flow.
+
+Resuming a run created with the previous filter rebuilds activity roots and the affected downstream artifacts.
 
 If the server is unavailable during a scripted run, analysis and report generation continue. Review status stays pending.
 

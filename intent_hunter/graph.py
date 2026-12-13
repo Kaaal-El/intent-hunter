@@ -44,6 +44,8 @@ def build(dispatch_path, roots_path, components_path):
             for item in (dispatch, activity_roots, components)
         ):
             raise GraphError("Expected version 1 artifacts with matching APK SHA-256 values")
+        if "excluded_activities" not in activity_roots:
+            raise GraphError("Rebuild activity-roots.json with the current activity eligibility rules")
         methods = {method["id"]: method for method in dispatch["methods"]}
         if len(methods) != len(dispatch["methods"]):
             raise GraphError("Dispatch artifact contains duplicate method IDs")
@@ -74,7 +76,8 @@ def build(dispatch_path, roots_path, components_path):
                 **root, "entry_method_ids": list(dict.fromkeys(entries)),
                 "traversal_status": "pending", "reachable_method_ids": [], "edge_ids": [],
             })
-        return traverse(apk_hash, components, roots, methods, edges)
+        return {**traverse(apk_hash, components, roots, methods, edges),
+                "excluded_activities": activity_roots["excluded_activities"]}
     except (KeyError, TypeError, json.JSONDecodeError, UnicodeError) as error:
         raise GraphError(f"Invalid call graph input: {error}") from error
 

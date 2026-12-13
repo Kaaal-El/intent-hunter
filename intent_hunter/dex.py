@@ -1,6 +1,7 @@
 """Run the JVM agents for DEX indexing, dispatch, and value analysis."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import shutil
 import subprocess
 from tempfile import NamedTemporaryFile
 
-from . import progress
+from . import components, progress
 
 
 JVM_TIMEOUT = None
@@ -120,3 +121,23 @@ def write_artifact(runtime_command, agent, output, *inputs, callbacks=(), timeou
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def write_activity_roots(runtime_command, output, index, inventory_path, *, callbacks, timeout):
+    try:
+        with inventory_path.open(encoding="utf-8") as stream:
+            inventory = json.load(stream)
+        activities = [row for row in inventory["components"] if row["type"] in components.ACTIVITY_TYPES]
+        legacy = any("activity_exclusion" not in row for row in activities)
+        if legacy:
+            for row in activities:
+                row["activity_exclusion"] = components.activity_exclusion(row, inventory["warnings"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise DexError("invalid_component_inventory", f"Invalid component inventory: {error}") from error
+    if not legacy:
+        write_artifact(runtime_command, "roots", output, index, inventory_path, callbacks=callbacks, timeout=timeout)
+        return
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent) as stream:
+        json.dump(inventory, stream)
+        stream.flush()
+        write_artifact(runtime_command, "roots", output, index, Path(stream.name), callbacks=callbacks, timeout=timeout)

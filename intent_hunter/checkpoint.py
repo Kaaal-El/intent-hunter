@@ -93,7 +93,7 @@ def options(args):
     if result["activity"] is not None:
         result["activity"] = activities(result["activity"])
         if not result["activity"]:
-            raise ValueError("At least one exported activity is required")
+            raise ValueError("At least one activity name is required")
     snippets = result["review_snippets"]
     result["snippets_sha256"] = digest(Path(snippets)) if snippets else None
     return result
@@ -127,9 +127,18 @@ def restore_options(folder, record, args):
         if name in saved and name not in getattr(args, "explicit_options", ()):
             value = saved[name]
             setattr(args, name, Path(value) if value is not None and name in PATH_OPTIONS else value)
+    if args.activity and "activity" not in getattr(args, "explicit_options", ()):
+        try:
+            roots = read_json(folder / "activity-roots.json")
+            if (roots["apk_sha256"] == record["apk"]["sha256"] and "excluded_activities" not in roots
+                    and set(activities(args.activity)) == {row["component"] for row in roots["roots"]}):
+                # Older runs saved an all-activities choice as a list of every root.
+                args.activity = None
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     args.callback = tuple(dict.fromkeys(args.callback or dex.CALLBACKS))
     if args.activity is not None and not activities(args.activity):
-        raise ValueError("At least one exported activity is required")
+        raise ValueError("At least one activity name is required")
     return saved
 
 
@@ -157,6 +166,8 @@ def output_names(folder, stage, apk_hash):
 
 
 def artifact_hashes(folder, stage, apk_hash, *, legacy=False):
+    if stage == "dex_index" and "excluded_activities" not in read_json(folder / "activity-roots.json"):
+        raise ValueError("Activity roots predate the activity eligibility rules")
     artifacts = {}
     for file in output_names(folder, stage, apk_hash):
         path = folder / file

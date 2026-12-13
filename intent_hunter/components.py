@@ -12,6 +12,7 @@ from . import progress
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 COMPONENT_TYPES = {"activity", "activity-alias", "service", "receiver", "provider"}
+ACTIVITY_TYPES = {"activity", "activity-alias"}
 
 
 class ManifestError(ValueError):
@@ -150,6 +151,28 @@ def component_key(kind, name):
     return ("activity" if kind == "activity-alias" else kind, name)
 
 
+def activity_exclusion(component, inventory_warnings):
+    warnings = component["warnings"]
+    if component["name"] is None:
+        return "activity name could not be resolved"
+    if "multiple_applications" in inventory_warnings or "duplicate_component_name" in warnings:
+        return "activity declaration is ambiguous"
+    if "alias_target_not_previously_declared" in warnings or "ambiguous_alias_target" in warnings:
+        return "alias target is missing or ambiguous"
+    if component["effective_exported"] is not True:
+        return ("activity is not exported" if component["effective_exported"] is False
+                else "activity export status could not be resolved")
+    if component["effective_enabled"] is not True:
+        return ("activity or application is disabled" if component["effective_enabled"] is False
+                else "activity or application enabled state could not be resolved")
+    if "unresolved_permission" in warnings:
+        return "activity launch permission could not be resolved"
+    permission = component["permissions"]["effective"]["permission"]
+    if permission:
+        return f"activity requires launch permission {permission}"
+    return None
+
+
 def inventory(root):
     package = root.get("package")
     sdk_elements = root.findall("uses-sdk")
@@ -239,6 +262,8 @@ def inventory(root):
         target = component["alias_target"]
         if target is not None and counts["activity", target] > 1:
             component["warnings"].append("ambiguous_alias_target")
+        if component["type"] in ACTIVITY_TYPES:
+            component["activity_exclusion"] = activity_exclusion(component, warnings)
     return {
         "schema_version": 1,
         "package": package,

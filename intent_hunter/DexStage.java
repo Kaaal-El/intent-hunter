@@ -19,6 +19,7 @@ import jadx.plugins.input.dex.sections.DexHeaderV41;
 import jadx.plugins.input.dex.utils.DexCheckSum;
 
 import java.io.IOException;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -84,7 +85,9 @@ class DexStage {
                     Integer dex_header_offset, String external_class) {}
     record Root(String component, String type, String implementation, Boolean effective_enabled,
                 List<String> warnings, List<Callback> callbacks) {}
-    record ActivityRoots(int schema_version, String apk_sha256, List<String> callbacks, List<Root> roots) {}
+    record ExcludedActivity(String component, String reason) {}
+    record ActivityRoots(int schema_version, String apk_sha256, List<String> callbacks, List<Root> roots,
+                         List<ExcludedActivity> excluded_activities) {}
     record Edge(String id, String caller, Invoke site, List<String> targets, List<String> unresolved) {}
     record GraphMethod(String id, String signature, String dex_file, int dex_header_offset,
                        int access_flags, boolean has_code, List<Edge> edges) {}
@@ -242,40 +245,50 @@ class DexStage {
             }
         }
         var roots = new ArrayList<Root>();
+        var excluded = new ArrayList<ExcludedActivity>();
         var components = inventory.getAsJsonArray("components");
         var progress = new Progress("Resolving activity roots", components.size());
         for (var entry : components) {
             var component = entry.getAsJsonObject();
             var type = string(component, "type");
-            var exported = component.get("effective_exported");
-            var enabled = component.get("effective_enabled");
             boolean alias = "activity-alias".equals(type);
-            if ((!alias && !"activity".equals(type)) || exported.isJsonNull() || !exported.getAsBoolean()
-                    || (!enabled.isJsonNull() && !enabled.getAsBoolean())) {
+            if (!alias && !"activity".equals(type)) {
                 progress.step();
                 continue;
             }
             String name = string(component, "name");
             String implementation = alias ? string(component, "alias_target") : name;
+            String descriptor = implementation == null ? null : "L" + implementation.replace('.', '/') + ";";
+            String exclusion = string(component, "activity_exclusion");
+            if (exclusion == null) {
+                var klass = classes.get(descriptor);
+                if (klass == null) {
+                    exclusion = "activity implementation is missing from the DEX index";
+                } else {
+                    int access = klass.get("access_flags").getAsInt();
+                    if (Modifier.isAbstract(access) || Modifier.isInterface(access)) {
+                        exclusion = "activity implementation is abstract or an interface";
+                    }
+                }
+            }
+            if (exclusion != null) {
+                excluded.add(new ExcludedActivity(name, exclusion));
+                progress.step();
+                continue;
+            }
             var flags = new ArrayList<String>();
             for (var warning : component.getAsJsonArray("warnings")) {
                 flags.add(warning.getAsString());
             }
-            boolean validTarget = implementation != null && !flags.contains("duplicate_component_name")
-                    && !flags.contains("alias_target_not_previously_declared")
-                    && !flags.contains("ambiguous_alias_target");
             var callbacks = new ArrayList<Callback>();
             for (String signature : signatures) {
-                callbacks.add(validTarget
-                        ? resolve(classes, "L" + implementation.replace('.', '/') + ";", signature)
-                        : unresolved(signature, "ambiguous_component", null));
+                callbacks.add(resolve(classes, descriptor, signature));
             }
-            roots.add(new Root(name, type, implementation, enabled.isJsonNull() ? null : enabled.getAsBoolean(),
-                    flags, callbacks));
+            roots.add(new Root(name, type, implementation, true, flags, callbacks));
             progress.step();
         }
         progress.report();
-        return new ActivityRoots(1, hash, signatures, roots);
+        return new ActivityRoots(1, hash, signatures, roots, excluded);
     }
 
     private static Callback resolve(Map<String, JsonObject> classes, String type, String signature) {
