@@ -97,6 +97,8 @@ def run(apk, out, args):
             start, preserved = checkpoint.first_unfinished(
                 out, record, saved_options, requested, args.through.replace("-", "_"),
             )
+            progress.header(apk, out, args.model, args.through, restored=len(preserved),
+                            verified=expected is not None)
             if start is not None:
                 invalid = STAGES[STAGES.index(start):]
                 record["stages"].update(dict.fromkeys(invalid, "pending"))
@@ -104,9 +106,6 @@ def run(apk, out, args):
                 record["checkpoint"] = {"version": 1, "apk_path": str(apk.resolve()),
                                         "options": requested, "artifacts": preserved}
                 write_json(run_path, record)
-                progress.log(f"  Resuming at {start.replace('_', '-')}")
-            else:
-                progress.log("  Requested stages are already complete")
         else:
             record = {
                 "schema_version": 1,
@@ -118,15 +117,28 @@ def run(apk, out, args):
             if args.command == "run":
                 record["checkpoint"] = {"version": 1, "apk_path": str(apk.resolve()),
                                         "options": checkpoint.options(args), "artifacts": {}}
+                try:
+                    size = apk.stat().st_size
+                except OSError:
+                    size = None
+                progress.header(apk, out, args.model, args.through, size=size)
         try:
-            return run_pipeline(apk, out, args, record, original)
+            result = run_pipeline(apk, out, args, record, original)
+            if args.command == "run":
+                review_pending = any(item.get("code") == "review_pending" for item in record["diagnostics"])
+                partial = result == 1 and review_pending and record["stages"]["report"] != "failed"
+                progress.finish(result, partial=partial)
+            return result
         except KeyboardInterrupt:
             for stage, status in record["stages"].items():
                 if status == "running":
                     record["diagnostics"].append({"stage": stage, "code": f"{stage}_interrupted",
                                                   "message": "Interrupted during execution"})
                     record_stage(run_path, record, stage, "interrupted")
+                    if "checkpoint" in record:
+                        progress.paused(apk, args.through)
                     break
+            progress.finish(130)
             return 130
 
 
@@ -171,8 +183,10 @@ def run_pipeline(apk, out, args, record, original):
                 dex.write_activity_roots(runtime, roots_path, index_path, components_path, callbacks=args.callback,
                                          timeout=jvm_timeout(args))
                 component_inventory = graph.read_artifact(components_path)
-                exclusions = {row["component"]: row["reason"]
-                              for row in graph.read_artifact(roots_path)["excluded_activities"]}
+                roots = graph.read_artifact(roots_path)
+                exclusions = {row["component"]: row["reason"] for row in roots["excluded_activities"]}
+                progress.details(progress.units(len(roots["roots"]),
+                                                "activity root discovered", "activity roots discovered"))
                 for row in component_inventory["components"]:
                     if row["type"] in components.ACTIVITY_TYPES:
                         reason = components.activity_exclusion(row, component_inventory["warnings"])
@@ -219,6 +233,8 @@ def run_pipeline(apk, out, args, record, original):
                     return fail(run_path, record, stage, "activity_selection", error)
                 record["checkpoint"]["options"]["activity"] = list(selected) or None
             record_stage(run_path, record, stage, "running")
+            if stage == "value_flow":
+                progress.details(progress.units(len(selected), "root selected", "roots selected"))
             try:
                 runtime = runtime or dex.runtime(args.jadx_jar)
                 write_apk_artifact(runtime, agent, path, apk, original, apk_inventory, *inputs,
@@ -305,6 +321,11 @@ def select_activities(call_graph, requested=()):
         return selected
     if not names or not sys.stdin.isatty():
         return names
+    with progress.suspend():
+        return prompt_activities(names)
+
+
+def prompt_activities(names):
     progress.log("\n  Manifest-eligible activities")
     for index, name in enumerate(names, 1):
         progress.log(f"    {index}) {name}")
@@ -493,6 +514,8 @@ def main():
                     "See intent-hunter run --help for pipeline options.",
     )
     parser.add_argument("--version", action="version", version=__version__)
+    add_progress_options(parser)
+    parser.set_defaults(plain=False, verbose=False, quiet=False)
     commands = parser.add_subparsers(dest="command")
     for name, help_text in (
         ("run", "run the pipeline (default command)"),
@@ -571,14 +594,25 @@ def main():
     command.add_argument("--review-index", type=Path,
                          help="combined review index (default: artifacts/local-review/index.json if present)")
     command.add_argument("--out", type=Path, required=True, help="report output directory")
+    for command in commands.choices.values():
+        add_progress_options(command)
     raw = sys.argv[1:]
+    leading = []
+    while raw and raw[0] in ("--plain", "--verbose", "--quiet"):
+        leading.append(raw[0])
+        raw = raw[1:]
     guided = not raw
     if guided:
-        with progress.console(sys.stderr):
+        if "--verbose" in leading and "--quiet" in leading:
+            parser.error("--verbose and --quiet are mutually exclusive")
+        with progress.console(sys.stderr, plain="--plain" in leading, verbose="--verbose" in leading,
+                              quiet="--quiet" in leading):
             raw = interactive_run()
     elif raw[0] not in commands.choices and raw[0] not in ("-h", "--help", "--version"):
         raw = ["run", *raw]
-    args = parser.parse_args(raw)
+    args = parser.parse_args([*leading, *raw])
+    if args.verbose and args.quiet:
+        parser.error("--verbose and --quiet are mutually exclusive")
     if args.command == "run":
         if sys.stdin.isatty() and args.out is None:
             if not args.resume:
@@ -603,14 +637,23 @@ def main():
         args.model = args.model or review.MODEL
     if (not guided and args.command == "run" and args.through in ("local-review", "report")
             and not args.resume and sys.stdin.isatty()):
-        with progress.console(sys.stderr):
+        with progress.console(sys.stderr, plain=args.plain, verbose=args.verbose, quiet=args.quiet):
             args.model_server, _ = model_choices(args.model_server)
             if "--model" not in raw:
                 args.model_server, args.model = choose_model(args.model_server)
     if args.command == "activity-roots" or (args.command == "run" and not args.resume):
         args.callback = tuple(dict.fromkeys(args.callback or dex.CALLBACKS))
-    with progress.console(sys.stderr):
+    with progress.console(sys.stderr, plain=args.plain, verbose=args.verbose, quiet=args.quiet):
         return execute(args)
+
+
+def add_progress_options(parser):
+    parser.add_argument("--plain", action="store_true", default=argparse.SUPPRESS,
+                        help="use line-based progress without terminal styling")
+    parser.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS,
+                        help="include internal operation counts on stderr")
+    parser.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
+                        help="show only prompts, issues, and the final status on stderr")
 
 
 def execute(args):
@@ -636,10 +679,16 @@ def execute(args):
             ValueError, OSError) as error:
         progress.stage(args.command, "failed")
         print(f"{args.command}: {error}", file=sys.stderr)
+        progress.finish(1)
         return 1
     except KeyboardInterrupt:
         progress.stage(args.command, "interrupted")
+        progress.finish(130)
         return 130
+    except Exception:
+        progress.stage(args.command, "failed")
+        progress.finish(1)
+        raise
 
 
 def standalone(args):

@@ -736,32 +736,23 @@ class ReviewBatches:
 
     def run(self):
         self.queue()
+        progress.review_batch(self.completed, self.requests, self.total)
         if not self.total:
             return
         self.plan.seek(0)
         remaining_batches = ([(signature, packet) for signature, packet in json.loads(line)
                               if self.jobs[signature]] for line in self.plan)
-        started = False
         for work in remaining_batches:
             if work:
-                if not started:
-                    progress.update("Model batches processed", self.completed, self.total,
-                                    force=True, percentage=True)
-                    started = True
                 self.submit(work)
                 if self.unavailable is not None:
-                    progress.update("Model review paused", self.completed, self.total,
-                                    final=True, percentage=True)
-                    progress.log(f"  {self.unavailable}")
+                    progress.review_batch(self.completed, self.requests, self.total, reason=self.unavailable)
                     # Record pending results for the rest of the plan without advancing the bar.
                     for remaining in remaining_batches:
                         self.submit(remaining)
                     break
             self.completed += 1
-            final = self.completed == self.total
-            if started or final:
-                progress.update("Model batches processed", self.completed, self.total,
-                                force=True, final=final, percentage=True)
+            progress.review_batch(self.completed, self.requests, self.total)
 
     def finish(self, signature, packet, *, result=None, diagnostic=None, write=True, request_number=None):
         if result is not None:
@@ -769,6 +760,7 @@ class ReviewBatches:
         for job in self.jobs.pop(signature):
             destination = window_destination(job, packet, "behavior", signature, "model")
             finish_window(self.folder, destination, result, diagnostic, write=write, request_number=request_number)
+            progress.review_result(diagnostic, submitted=request_number is not None)
 
     def submit(self, work):
         if self.unavailable:
@@ -789,9 +781,10 @@ class ReviewBatches:
             return
 
         self.requests += 1
-        label = f"Batch {self.completed + 1}/{self.total} · request {self.requests}"
+        progress.review_batch(self.completed, self.requests, self.total)
+        label = f"Submitting batch {self.completed + 1:,}/{self.total:,}"
         try:
-            with progress.waiting(label, count=self.completed, total=self.total, percentage=True):
+            with progress.waiting(label):
                 answers = batch_results(self.client.complete(payload), len(work))
         except ReviewError as error:
             for signature, packet in work:
@@ -859,7 +852,7 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
                         else:
                             batches.add(packet, job, context_signature)
             model_windows = sum("behavior" in questions and "behavior" not in job["results"] for job in jobs)
-            progress.update("Review windows planned", model_windows, model_windows, force=True, final=True)
+            progress.review_plan(chain_number, jobs, model_windows, batches.reused)
             batches.run()
     except (KeyError, TypeError, AttributeError) as error:
         raise ReviewError(f"Invalid review evidence: {error}") from error
@@ -873,9 +866,4 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
                 "model_batch_count": batches.total, "model_request_count": batches.requests,
                 "reviewed_apk_method_count": len(reviewed_methods), "windows": jobs}
     save(review_dir / index_name(questions), artifact)
-    progress.update("Review graphs processed", chain_number, chain_number, final=True)
-    progress.log(f"  Review graphs {chain_number} · windows {len(jobs)} · model windows {artifact['model_window_count']}")
-    if batches.reused:
-        progress.log(f"  Reused {batches.reused} completed model windows")
-    progress.log(f"  Model batches {batches.total} · requests submitted {batches.requests}")
     return artifact

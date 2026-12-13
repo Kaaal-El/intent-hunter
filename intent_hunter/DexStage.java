@@ -63,6 +63,11 @@ class DexStage {
         }
 
         void report() {
+            report(label, count, total);
+            lastUpdate = System.nanoTime();
+        }
+
+        static void report(String label, long count, String total) {
             if (PROGRESS_PATH == null) {
                 return;
             }
@@ -71,7 +76,6 @@ class DexStage {
             } catch (IOException ignored) {
                 // A failed progress update must not affect the analysis result.
             }
-            lastUpdate = System.nanoTime();
         }
     }
 
@@ -1951,6 +1955,7 @@ class ValueFlow {
         var coverage = new ArrayList<Coverage>();
         var evidence = new LinkedHashMap<LocatedUse, Evidence>();
         var progress = new DexStage.Progress("Building value-flow evidence by root", graph.roots().size());
+        int analyzedRoots = 0;
         for (var root : graph.roots()) {
             var unresolved = root.edge_ids().stream().filter(id -> !edges.get(id).unresolved().isEmpty()).toList();
             var callbacks = root.callbacks().stream().filter(callback -> !callback.status().equals("resolved")).toList();
@@ -1964,6 +1969,7 @@ class ValueFlow {
             var references = new HashMap<String, Set<String>>();
             var paths = new HashMap<String, Set<EntryPath>>();
             analyzeEntries(root, evidence, references, paths);
+            analyzedRoots++;
             for (var read : rootReads) {
                 var entryPaths = paths.get(read.id());
                 if (entryPaths != null) {
@@ -1974,6 +1980,7 @@ class ValueFlow {
             progress.step();
         }
         progress.report();
+        DexStage.Progress.report("Analyzed value-flow roots", analyzedRoots, "-");
         var result = traces.entrySet().stream().map(entry -> new Trace(entry.getKey(), entry.getValue())).toList();
         return new Artifact(1, graph.apk_sha256(), "incoming_activity_intents", result,
                 List.copyOf(evidence.values()), coverage, List.of(

@@ -7,6 +7,7 @@ name = "intent-hunter"
 version = "0.1.0"
 description = "Static Android APK Intent analysis"
 requires-python = ">=3.9"
+dependencies = ["rich>=13"]
 
 [project.scripts]
 intent-hunter = "intent_hunter.__main__:main"
