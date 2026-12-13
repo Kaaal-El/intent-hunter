@@ -88,6 +88,8 @@ Expanded the default activity entries to include construction, additional lifecy
 
 ### 7. Local AI review
 
+- [x] **Preserve Stage 7 batch numbering on resume.** Keep the full batch plan and resume at the first batch with unfinished work. The simulated interruption at batch 2 of 3 resumed at batch 2 of 3 with one saved batch already counted. A partial-response replay sent only the missing window in batch 2 and skipped the cached batch 3. Fully cached replay reached 100% with no model requests. All seven repository tests passed. Verification used a model test double.
+
 - [x] Removed the default model inference socket timeout. CLI checks with a mock transport verified that omission and zero pass an unlimited timeout, positive values pass through in seconds, and invalid values are rejected. A simulated socket timeout still produces the model request diagnostic. Model discovery retains its five-second timeout. The `test4` model run was not repeated.
 
 - [x] Diagnosed the incomplete `test4` review. The index and result artifacts show 18 successful model requests, a timeout on request 19, and 21 planned requests left unsubmitted by the earlier pause behavior. Static analysis and report assembly passed. The timeout aligned with the 90-second default, but the run artifacts do not establish why the model server stalled.

@@ -709,22 +709,21 @@ class ReviewBatches:
         destination = window_destination(job, packet, "behavior", signature, "model")
         allowed = referenced_ids(packet)
         existing = saved_result(self.folder / destination[1], signature, "behavior", allowed)
+        if existing is None:
+            existing = saved_result(self.cache_path(signature), signature, "behavior", allowed)
         if existing is not None:
             finish_window(self.folder, destination, existing)
             self.reused += 1
-            return
-        existing = saved_result(self.cache_path(signature), signature, "behavior", allowed)
-        if existing is not None:
-            finish_window(self.folder, destination, existing)
-            self.reused += 1
-            return
+
+        # Keep cached windows in the plan so resuming preserves the original batch boundaries.
         if signature in self.jobs:
-            self.jobs[signature].append(job)
+            if existing is None:
+                self.jobs[signature].append(job)
             return
         prospective = [*self.pending.values(), normalized]
         if self.pending and not self.fits(self.client.batch_request(prospective)):
             self.queue()
-        self.jobs[signature] = [job]
+        self.jobs[signature] = [job] if existing is None else []
         self.pending[signature] = normalized
         if len(self.pending) >= self.batch_size:
             self.queue()
@@ -740,21 +739,29 @@ class ReviewBatches:
         if not self.total:
             return
         self.plan.seek(0)
-        progress.update("Model batches processed", 0, self.total, force=True, percentage=True)
-        for line in self.plan:
-            self.submit(json.loads(line))
-            if self.unavailable is not None:
-                progress.update("Model review paused", self.completed, self.total,
-                                final=True, percentage=True)
-                progress.log(f"  {self.unavailable}")
-                # Record pending results for the rest of the plan without advancing the bar.
-                for remaining in self.plan:
-                    self.submit(json.loads(remaining))
-                break
+        remaining_batches = ([(signature, packet) for signature, packet in json.loads(line)
+                              if self.jobs[signature]] for line in self.plan)
+        started = False
+        for work in remaining_batches:
+            if work:
+                if not started:
+                    progress.update("Model batches processed", self.completed, self.total,
+                                    force=True, percentage=True)
+                    started = True
+                self.submit(work)
+                if self.unavailable is not None:
+                    progress.update("Model review paused", self.completed, self.total,
+                                    final=True, percentage=True)
+                    progress.log(f"  {self.unavailable}")
+                    # Record pending results for the rest of the plan without advancing the bar.
+                    for remaining in remaining_batches:
+                        self.submit(remaining)
+                    break
             self.completed += 1
             final = self.completed == self.total
-            progress.update("Model batches processed", self.completed, self.total,
-                            force=True, final=final, percentage=True)
+            if started or final:
+                progress.update("Model batches processed", self.completed, self.total,
+                                force=True, final=final, percentage=True)
 
     def finish(self, signature, packet, *, result=None, diagnostic=None, write=True, request_number=None):
         if result is not None:

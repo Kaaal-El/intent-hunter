@@ -66,13 +66,27 @@ class ResumeTests(unittest.TestCase):
                         prepare(plan).run()
                     before = [call.args[0] for call in complete.call_args_list]
             with TemporaryFile(mode="w+t", encoding="utf-8", dir=folder) as plan:
-                with patch.object(client, "complete", return_value=answer) as complete:
+                stderr = io.StringIO()
+                with patch.object(client, "complete", return_value=answer) as complete, \
+                        review.progress.console(stderr):
                     batches = prepare(plan)
                     batches.run()
                     self.assertEqual(batches.reused, 1)
                     self.assertEqual(complete.call_count, 2)
                     self.assertEqual(complete.call_args_list[0].args[0], before[1])
                     self.assertNotIn(before[0], [call.args[0] for call in complete.call_args_list])
+                lines = stderr.getvalue().splitlines()
+                self.assertIn("33%  Model batches processed  (1/3)", lines[0])
+                self.assertIn("Batch 2/3 · request 1", lines[1])
+                self.assertIn("Batch 3/3 · request 2", lines[3])
+                self.assertIn("100%  Model batches processed  (3/3)", lines[-1])
+            with TemporaryFile(mode="w+t", encoding="utf-8", dir=folder) as plan:
+                stderr = io.StringIO()
+                with patch.object(client, "complete") as complete, review.progress.console(stderr):
+                    batches = prepare(plan)
+                    batches.run()
+                complete.assert_not_called()
+                self.assertIn("100%  Model batches processed  (3/3)", stderr.getvalue())
 
 
 if __name__ == "__main__":
