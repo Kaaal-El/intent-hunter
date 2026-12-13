@@ -22,6 +22,7 @@ tmp*/
 sootOutput/
 build/
 dist/
+*.egg-info/
 target/
 out/
 .gradle/

@@ -11,6 +11,11 @@ _current = ContextVar("intent_hunter_progress", default=None)
 
 
 class Console:
+    STAGES = (
+        "intake", "manifest", "dex_index", "call_graph", "input_discovery",
+        "value_flow", "local_review", "report",
+    )
+
     def __init__(self, stream):
         self.stream = stream
         self.interactive = stream.isatty()
@@ -39,22 +44,25 @@ class Console:
 
     def stage(self, name, status):
         label = name.replace("_", "-")
+        position = self.STAGES.index(name) + 1 if name in self.STAGES else None
+        prefix = f"[{position}/8] " if position else ""
         if status == "running":
             self.started[name] = monotonic()
-            self.write(f"[{label}] Starting")
+            self.write(f"  > {prefix}{label}")
             return
         started = self.started.pop(name, None)
         elapsed = f" ({monotonic() - started:.1f}s)" if started is not None else ""
-        outcome = {"passed": "Completed", "failed": "Failed", "pending": "Pending",
-                   "interrupted": "Interrupted"}[status]
-        self.write(f"[{label}] {outcome}{elapsed}")
+        outcome = {"passed": "done", "failed": "failed", "pending": "pending",
+                   "interrupted": "stopped"}[status]
+        icon = {"passed": "+", "failed": "!", "pending": "~", "interrupted": "!"}[status]
+        self.write(f"  {icon} {prefix}{label} · {outcome}{elapsed}")
 
     def update(self, label, count=None, total=None, *, force=False, final=False, percentage=False):
         now = monotonic()
         if not (force or final) and now - self.last_update < self.interval:
             return
         self.last_update = now
-        width = 18
+        width = 20
         if total is None:
             position = (count if count is not None else int(now / self.interval)) % width
             bar = "-" * position + ">" + "-" * (width - position - 1)
@@ -65,10 +73,10 @@ class Console:
             detail = f"{count}/{total}"
         if percentage and total is not None:
             percent = min(100, 100 * count // total) if total else 100
-            message = f"{percent:3d}% {detail} {label}"
+            message = f"{percent:3d}%  {label}  ({detail})"
         else:
-            message = f"{label} {detail}"
-        self.write(f"  [{bar}] {message}".rstrip(), overwrite=self.interactive and not final)
+            message = f"{label}  {detail}".rstrip()
+        self.write(f"    [{bar}] {message}".rstrip(), overwrite=self.interactive and not final)
 
 
 @contextmanager

@@ -74,6 +74,33 @@ class ModelCapacity(ReviewError):
     """The request exceeded the context or response capacity."""
 
 
+def model_ids(server, timeout=5):
+    """Return model IDs exposed by an OpenAI-compatible local server."""
+    try:
+        url = urlsplit(server)
+        port = url.port
+    except ValueError as error:
+        raise ReviewError(f"Invalid model server URL: {error}") from error
+    if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost", "::1")
+            or url.username is not None or url.password is not None
+            or port == 0 or url.path not in ("", "/") or url.query or url.fragment):
+        raise ReviewError("Use an HTTP loopback server URL without a path")
+    request = Request(server.rstrip("/") + "/v1/models")
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            payload = json.loads(response.read(RESPONSE_BYTES).decode("utf-8"))
+    except HTTPError as error:
+        raise ModelUnavailable(f"Model server returned HTTP {error.code}") from error
+    except (URLError, OSError, HTTPException, UnicodeError, json.JSONDecodeError) as error:
+        raise ModelUnavailable(f"Model list request failed: {error}") from error
+    models = payload.get("data") if isinstance(payload, dict) else None
+    ids = [item.get("id") for item in models or () if isinstance(item, dict) and item.get("id")]
+    if not ids:
+        raise ModelUnavailable("Model server returned no models")
+    return tuple(ids)
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
@@ -451,13 +478,15 @@ class LocalModel:
                 or url.username is not None or url.password is not None
                 or port == 0 or url.path not in ("", "/") or url.query or url.fragment):
             raise ReviewError("Use an HTTP loopback server URL without a path")
-        if not math.isfinite(timeout) or timeout <= 0 or not model.strip():
-            raise ReviewError("Model name and a positive finite timeout are required")
+        if not model.strip():
+            raise ReviewError("Model name is required")
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+            raise ReviewError("Model timeout must be finite and nonnegative")
         if context_tokens < 1024 or not 0 <= min_free_percent <= 100:
             raise ReviewError("Context must be at least 1024 tokens and memory threshold must be 0 to 100 percent")
         self.server = server.rstrip("/")
         self.model = model
-        self.timeout = timeout
+        self.timeout = timeout or None
         self.context_tokens = context_tokens
         self.output_tokens = min(OUTPUT_TOKENS, context_tokens // 4)
         self.min_free_percent = min_free_percent
@@ -558,8 +587,11 @@ class LocalModel:
         try:
             envelope = json.loads(body)
             if isinstance(envelope, dict) and "error" in envelope:
-                resource_error(str(envelope["error"]))
-                raise ModelUnavailable("Local server returned a model error")
+                error = envelope["error"]
+                resource_error(str(error))
+                message = error.get("message") if isinstance(error, dict) else error
+                detail = f": {message[:512]}" if nonblank(message) else ""
+                raise ModelUnavailable(f"Local server returned a model error{detail}")
             result = envelope["choices"][0]
             if result["finish_reason"] == "length":
                 raise ModelCapacity("Model stopped with reason length")
@@ -613,17 +645,21 @@ def window_destination(job, packet, agent, signature, source):
     return job, relative, outcome
 
 
-def finish_window(folder, destination, result=None, diagnostic=None, *, write=True):
+def finish_window(folder, destination, result=None, diagnostic=None, *, write=True, request_number=None):
     job, relative, outcome = destination
     if result is not None:
         outcome.update(status="passed", result=result)
     else:
         outcome.update(status="pending", diagnostic=diagnostic)
+    if request_number is not None:
+        outcome["model_request"] = request_number
     if write:
         save(folder / relative, outcome)
     index = {"status": outcome["status"], "path": relative.as_posix() if write or result is not None else None}
     if diagnostic is not None:
         index["diagnostic"] = diagnostic
+    if request_number is not None:
+        index["model_request"] = request_number
     job["results"][outcome["agent"]] = index
 
 
@@ -701,78 +737,66 @@ class ReviewBatches:
         if not self.total:
             return
         self.plan.seek(0)
-        progress.update("Behavior batches processed", 0, self.total, force=True, percentage=True)
+        progress.update("Model batches processed", 0, self.total, force=True, percentage=True)
         for line in self.plan:
             self.submit(json.loads(line))
+            if self.unavailable is not None:
+                progress.update("Model review paused", self.completed, self.total,
+                                final=True, percentage=True)
+                progress.log(f"  {self.unavailable}")
+                # Record pending results for the rest of the plan without advancing the bar.
+                for remaining in self.plan:
+                    self.submit(json.loads(remaining))
+                break
             self.completed += 1
             final = self.completed == self.total
-            progress.update("Behavior batches processed", self.completed, self.total,
+            progress.update("Model batches processed", self.completed, self.total,
                             force=True, final=final, percentage=True)
 
-    def finish(self, signature, packet, *, result=None, diagnostic=None, write=True):
+    def finish(self, signature, packet, *, result=None, diagnostic=None, write=True, request_number=None):
         if result is not None:
             save(self.cache_path(signature), {"request_sha256": signature, "status": "passed", "result": result})
         for job in self.jobs.pop(signature):
             destination = window_destination(job, packet, "behavior", signature, "model")
-            finish_window(self.folder, destination, result, diagnostic, write=write)
+            finish_window(self.folder, destination, result, diagnostic, write=write, request_number=request_number)
 
-    def submit(self, work, retry=True):
+    def submit(self, work):
         if self.unavailable:
             for signature, packet in work:
                 self.finish(signature, packet, diagnostic=self.unavailable, write=False)
             return
-        if len(work) > self.batch_size:
-            limit = self.batch_size
-            for start in range(0, len(work), limit):
-                self.submit(work[start:start + limit], retry)
-            return
         payload = self.client.batch_request([packet for _, packet in work])
+        if not self.fits(payload):
+            for signature, packet in work:
+                self.finish(signature, packet, diagnostic="Window exceeds the configured request budget")
+            return
         try:
-            if not self.fits(payload):
-                raise ModelCapacity("Window exceeds the configured request budget")
             self.client.check_memory()
-            self.requests += 1
-            label = f"Batch {self.completed + 1}/{self.total} · request {self.requests}"
-            with progress.waiting(label, count=self.completed, total=self.total, percentage=True):
-                answers = batch_results(self.client.complete(payload), len(work))
         except ModelUnavailable as error:
-            # A server or host memory failure stops new inference for this run.
             self.unavailable = str(error)
             for signature, packet in work:
                 self.finish(signature, packet, diagnostic=self.unavailable)
             return
-        except ModelCapacity as error:
-            if len(work) > 1:
-                middle = len(work) // 2
-                self.batch_size = min(self.batch_size, max(1, middle))
-                self.submit(work[:middle], retry)
-                self.submit(work[middle:], retry)
-            else:
-                signature, packet = work[0]
-                self.finish(signature, packet, diagnostic=str(error))
-            return
+
+        self.requests += 1
+        label = f"Batch {self.completed + 1}/{self.total} · request {self.requests}"
+        try:
+            with progress.waiting(label, count=self.completed, total=self.total, percentage=True):
+                answers = batch_results(self.client.complete(payload), len(work))
         except ReviewError as error:
-            if len(work) > 1 and retry:
-                for item in work:
-                    self.submit([item], retry=False)
-            else:
-                for signature, packet in work:
-                    self.finish(signature, packet, diagnostic=str(error))
+            for signature, packet in work:
+                self.finish(signature, packet, diagnostic=str(error), request_number=self.requests)
             return
-        incomplete = []
-        for index, item in enumerate(work, start=1):
-            signature, packet = item
+        for index, (signature, packet) in enumerate(work, start=1):
+            identifier = f"w{index}"
             try:
-                answer = validate(answers.get(f"w{index}"), "behavior", referenced_ids(packet))
+                if identifier not in answers:
+                    raise ReviewError(f"Missing or duplicate model result for {identifier}")
+                answer = validate(answers[identifier], "behavior", referenced_ids(packet))
             except ReviewError as error:
-                if len(work) > 1 and retry:
-                    incomplete.append(item)
-                else:
-                    self.finish(signature, packet, diagnostic=str(error))
+                self.finish(signature, packet, diagnostic=str(error), request_number=self.requests)
             else:
                 self.finish(signature, packet, result=answer)
-        if incomplete:
-            self.submit(incomplete, retry=False)
 
 
 def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, expected_hash=None,
@@ -822,6 +846,8 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
                             finish_window(review_dir, destination, diagnostic="Evidence exceeds the prompt budget")
                         else:
                             batches.add(packet, job, context_signature)
+            model_windows = sum("behavior" in questions and "behavior" not in job["results"] for job in jobs)
+            progress.update("Review windows planned", model_windows, model_windows, force=True, final=True)
             batches.run()
     except (KeyError, TypeError, AttributeError) as error:
         raise ReviewError(f"Invalid review evidence: {error}") from error
@@ -830,9 +856,12 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
     ) for job in jobs)
     artifact = {"schema_version": 1, "apk_sha256": graph["apk_sha256"], "model": client.model,
                 "server": client.server, "agents": list(questions), "status": "passed" if complete else "pending",
-                "review_graph_count": chain_number, "reviewed_apk_method_count": len(reviewed_methods), "windows": jobs}
+                "review_graph_count": chain_number, "review_window_count": len(jobs),
+                "model_window_count": model_windows,
+                "model_batch_count": batches.total, "model_request_count": batches.requests,
+                "reviewed_apk_method_count": len(reviewed_methods), "windows": jobs}
     save(review_dir / index_name(questions), artifact)
     progress.update("Review graphs processed", chain_number, chain_number, final=True)
-    progress.log(f"  Reviewed APK methods {len(reviewed_methods)} · windows {len(jobs)}")
-    progress.log(f"  Model requests submitted {batches.requests}")
+    progress.log(f"  Review graphs {chain_number} · windows {len(jobs)} · model windows {artifact['model_window_count']}")
+    progress.log(f"  Model batches {batches.total} · requests submitted {batches.requests}")
     return artifact

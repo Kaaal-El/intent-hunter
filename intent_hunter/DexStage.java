@@ -102,7 +102,8 @@ class DexStage {
                         read(args[1]), read(args[2]), Arrays.asList(args).subList(4, args.length)));
                 case "dispatch" -> write(args[2], new Dispatch(read(args[1])).index());
                 case "inputs" -> write(args[4], new InputDiscovery(read(args[3]), read(args[2])).scan(args[1]));
-                case "value-flow" -> write(args[5], new ValueFlow(read(args[2]), read(args[3]), read(args[4]))
+                case "value-flow" -> write(args[5], new ValueFlow(read(args[2]), read(args[3]), read(args[4]),
+                        Arrays.asList(args).subList(6, args.length))
                         .scan(args[1]));
                 default -> throw new IllegalArgumentException("Unknown DEX agent");
             }
@@ -1154,9 +1155,10 @@ class ValueFlow {
     private final Set<String> intentWriters = new HashSet<>();
     private final Map<Field, Set<String>> fieldReaders = new HashMap<>();
 
-    ValueFlow(JsonObject inventory, JsonObject graph, JsonObject reads) {
+    ValueFlow(JsonObject inventory, JsonObject graph, JsonObject reads, List<String> selectedRoots) {
         this.inventory = inventory;
-        this.graph = DexStage.JSON.fromJson(graph, Graph.class);
+        var loadedGraph = DexStage.JSON.fromJson(graph, Graph.class);
+        this.graph = selectedRoots.isEmpty() ? loadedGraph : selectRoots(loadedGraph, new HashSet<>(selectedRoots));
         this.reads = DexStage.JSON.fromJson(reads, InputDiscovery.Artifact.class);
         String hash = DexStage.string(inventory, "apk_sha256");
         if (hash == null || !hash.equals(this.graph.apk_sha256()) || !hash.equals(this.reads.apk_sha256())
@@ -1168,6 +1170,15 @@ class ValueFlow {
             throw new IllegalArgumentException("Value flow requires a completed call graph");
         }
         indexEvidence();
+    }
+
+    private static Graph selectRoots(Graph graph, Set<String> selected) {
+        var roots = graph.roots().stream().filter(root -> selected.contains(root.component())).toList();
+        var methods = roots.stream().flatMap(root -> root.reachable_method_ids().stream()).collect(java.util.stream.Collectors.toSet());
+        var edges = roots.stream().flatMap(root -> root.edge_ids().stream()).collect(java.util.stream.Collectors.toSet());
+        return new Graph(graph.schema_version(), graph.apk_sha256(), graph.traversal_status(),
+                graph.methods().stream().filter(method -> methods.contains(method.id())).toList(),
+                graph.edges().stream().filter(edge -> edges.contains(edge.id())).toList(), roots);
     }
 
     private void indexEvidence() {
@@ -1225,6 +1236,10 @@ class ValueFlow {
         }
         var seen = new HashSet<String>();
         for (var read : reads.reads()) {
+            var expectedRoots = read.roots().stream().filter(rootNames::contains).toList();
+            if (expectedRoots.isEmpty()) {
+                continue;
+            }
             var method = indexes.get(read.method_id());
             var edge = edges.get(read.edge_id());
             if (method == null || edge == null || !edge.caller().equals(method.id())
@@ -1233,7 +1248,7 @@ class ValueFlow {
                     || edge.site().instruction_offset() != read.instruction_offset()
                     || edge.site().file_offset() != read.file_offset()
                     || read.getter() == null || !read.getter().equals(edge.site().target_method())
-                    || !methodRoots.getOrDefault(read.method_id(), List.of()).equals(read.roots())
+                    || !methodRoots.getOrDefault(read.method_id(), List.of()).equals(expectedRoots)
                     || read.id() == null || !seen.add(read.id())
                     || sources.computeIfAbsent(method.id(), ignored -> new HashMap<>())
                             .put(read.instruction_offset(), read) != null) {

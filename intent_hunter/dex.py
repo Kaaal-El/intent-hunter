@@ -11,6 +11,9 @@ from tempfile import NamedTemporaryFile
 from . import progress
 
 
+JVM_TIMEOUT = None
+
+
 CALLBACKS = (
     "<init>()V",
     "onCreate(Landroid/os/Bundle;)V",
@@ -75,43 +78,45 @@ def runtime(explicit_jar):
     return [java, "-cp", str(Path(jar).resolve()), str(Path(__file__).with_name("DexStage.java").resolve())]
 
 
-def invoke(runtime_command, *args, status_path=None):
+def invoke(runtime_command, *args, status_path=None, timeout=JVM_TIMEOUT):
     env = None if status_path is None else {**os.environ, "INTENT_HUNTER_JVM_PROGRESS": str(status_path)}
     try:
         with progress.waiting(f"JADX · {args[0]}", status_path):
             result = subprocess.run(
                 [*runtime_command, *args], capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=180, check=True, env=env,
+                encoding="utf-8", errors="replace", timeout=timeout, check=True, env=env,
             )
     except subprocess.CalledProcessError as error:
         detail = error.stderr.strip() or error.stdout.strip() or str(error)
         raise DexError("jvm_agent_failed", detail) from error
     except subprocess.TimeoutExpired as error:
-        raise DexError("jvm_agent_timeout", "JVM agent exceeded 180 seconds") from error
+        limit = f"{timeout} seconds" if timeout is not None else "configured timeout"
+        raise DexError("jvm_agent_timeout", f"JVM agent exceeded {limit}") from error
     except OSError as error:
         raise DexError("jvm_agent_io", str(error)) from error
     return result.stdout.strip()
 
 
-def versions(runtime_command):
-    values = invoke(runtime_command, "version").splitlines()
+def versions(runtime_command, timeout=JVM_TIMEOUT):
+    values = invoke(runtime_command, "version", timeout=timeout).splitlines()
     if len(values) != 2 or not all(values):
         raise DexError("jvm_version", "Could not read JADX and JDK versions")
     return dict(zip(("jadx", "java"), values))
 
 
-def write_artifact(runtime_command, agent, output, *inputs, callbacks=()):
+def write_artifact(runtime_command, agent, output, *inputs, callbacks=(), timeout=JVM_TIMEOUT):
     temporary = output.with_suffix(".tmp")
     try:
         if progress.enabled():
             with NamedTemporaryFile(dir=output.parent, prefix=".progress-", delete=False) as status:
                 status_path = Path(status.name).resolve()
             try:
-                invoke(runtime_command, agent, *inputs, temporary, *callbacks, status_path=status_path)
+                invoke(runtime_command, agent, *inputs, temporary, *callbacks,
+                       status_path=status_path, timeout=timeout)
             finally:
                 status_path.unlink(missing_ok=True)
         else:
-            invoke(runtime_command, agent, *inputs, temporary, *callbacks)
+            invoke(runtime_command, agent, *inputs, temporary, *callbacks, timeout=timeout)
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)

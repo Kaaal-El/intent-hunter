@@ -87,17 +87,18 @@ def run(apk, out, args):
     record_stage(run_path, record, "dex_index", "running")
     try:
         runtime = dex.runtime(args.jadx_jar)
-        record["tools"].update(dex.versions(runtime))
+        record["tools"].update(dex.versions(runtime, jvm_timeout(args)))
         if original != file_state(apk.stat()):
             raise dex.DexError("input_changed", "APK changed before DEX indexing")
         index_path = out / "dex-index.json"
-        dex.write_artifact(runtime, "index", index_path, apk, apk_inventory)
+        dex.write_artifact(runtime, "index", index_path, apk, apk_inventory, timeout=jvm_timeout(args))
         if original != file_state(apk.stat()):
             index_path.unlink()
             raise dex.DexError("input_changed", "APK changed during DEX indexing")
         if args.command == "run":
             dex.write_artifact(runtime, "roots", out / "activity-roots.json",
-                               index_path, out / "component-inventory.json", callbacks=args.callback)
+                               index_path, out / "component-inventory.json", callbacks=args.callback,
+                               timeout=jvm_timeout(args))
     except (dex.DexError, OSError) as error:
         code = error.code if isinstance(error, dex.DexError) else "dex_index_io"
         return fail(run_path, record, "dex_index", code, error)
@@ -108,7 +109,7 @@ def run(apk, out, args):
     record_stage(run_path, record, "call_graph", "running")
     try:
         dispatch_path = out / "dispatch.json"
-        dex.write_artifact(runtime, "dispatch", dispatch_path, index_path)
+        dex.write_artifact(runtime, "dispatch", dispatch_path, index_path, timeout=jvm_timeout(args))
         artifact = graph.build(dispatch_path, out / "activity-roots.json", out / "component-inventory.json")
         write_json(out / "call-graph.json", artifact)
         if artifact["traversal_status"] == "interrupted":
@@ -124,13 +125,21 @@ def run(apk, out, args):
 
     graph_path = out / "call-graph.json"
     input_reads = out / "input-reads.json"
+    selected_activities = ()
     for stage, agent, path, inputs in (
         ("input_discovery", "inputs", input_reads, (graph_path,)),
         ("value_flow", "value-flow", out / "value-flow.json", (graph_path, input_reads)),
     ):
+        if stage == "value_flow":
+            try:
+                selected_activities = select_activities(graph_path, args.activity)
+            except ValueError as error:
+                return fail(run_path, record, stage, "activity_selection", error)
         record_stage(run_path, record, stage, "running")
         try:
-            write_apk_artifact(runtime, agent, path, apk, original, apk_inventory, *inputs)
+            selected = selected_activities if stage == "value_flow" else ()
+            write_apk_artifact(runtime, agent, path, apk, original, apk_inventory, *inputs,
+                               callbacks=selected, timeout=jvm_timeout(args))
         except (dex.DexError, OSError) as error:
             code = error.code if isinstance(error, dex.DexError) else f"{stage}_io"
             return fail(run_path, record, stage, code, error)
@@ -171,9 +180,10 @@ def run_review(folder, args, questions=tuple(review.QUESTIONS), expected_hash=No
 
 
 def add_review_options(command):
-    command.add_argument("--model-server", default=review.SERVER, help="loopback model server URL")
-    command.add_argument("--model", default=review.MODEL, help="local chat model ID")
-    command.add_argument("--model-timeout", type=float, default=90, help="model socket timeout in seconds")
+    command.add_argument("--model-server", help="loopback model server URL")
+    command.add_argument("--model", help="local chat model ID")
+    command.add_argument("--model-timeout", type=float,
+                         help="model socket timeout in seconds; omitted or 0 disables timeout")
     command.add_argument("--prompt-bytes", type=int, default=review.INPUT_BYTES,
                          help="maximum serialized prompt bytes per query")
     command.add_argument("--batch-size", type=int, default=review.BATCH_SIZE,
@@ -185,10 +195,100 @@ def add_review_options(command):
     command.add_argument("--review-snippets", type=Path, help="JSON object of JADX snippets by evidence ID")
 
 
-def write_apk_artifact(runtime, agent, path, apk, original, inventory_path, *inputs):
+def add_jvm_options(command):
+    command.add_argument("--jvm-timeout", type=int, default=0,
+                         help="JVM timeout in seconds; 0 disables timeout")
+
+
+def jvm_timeout(args):
+    return args.jvm_timeout or None
+
+
+def select_activities(call_graph, requested=()):
+    names = tuple(root["component"] for root in
+                  graph.read_artifact(call_graph)["roots"])
+    if requested:
+        requested = tuple(name.strip() for item in requested for name in item.split(",") if name.strip())
+        unknown = [name for name in requested if name not in names]
+        if unknown:
+            raise ValueError(f"Unknown exported activity: {unknown[0]}")
+        selected = tuple(dict.fromkeys(requested))
+        if not selected:
+            raise ValueError("At least one exported activity is required")
+        return selected
+    if not sys.stdin.isatty() or len(names) <= 1:
+        return names
+    progress.log("\n  Exported activities")
+    for index, name in enumerate(names, 1):
+        progress.log(f"    {index}) {name}")
+    progress.log("    a) All activities")
+    while True:
+        choice = prompt("Select activity numbers, comma-separated, or a")
+        if choice.lower() == "a":
+            return names
+        try:
+            selected = tuple(names[int(item.strip()) - 1] for item in choice.split(","))
+            if selected and len(set(selected)) == len(selected):
+                return selected
+        except (ValueError, IndexError):
+            pass
+        progress.log("  ! Choose activity numbers or a.")
+
+
+def prompt(text):
+    sys.stderr.write(f"\n{text}: ")
+    sys.stderr.flush()
+    while True:
+        value = input().strip()
+        if value:
+            return value
+        progress.log("  ! Required.")
+
+
+def model_choices(server):
+    while True:
+        try:
+            return server, review.model_ids(server)
+        except review.ReviewError:
+            server = prompt(f"LLM host URL ({server} unavailable)")
+
+
+def choose_model(server):
+    server, models = model_choices(server)
+    progress.log("\n  Available local models")
+    for index, model in enumerate(models, 1):
+        progress.log(f"    {index}) {model}")
+    while True:
+        choice = prompt("Select model number")
+        try:
+            selected = models[int(choice) - 1]
+            progress.log(f"  Selected model: {selected}")
+            return server, selected
+        except (ValueError, IndexError):
+            progress.log(f"  ! Choose 1-{len(models)}.")
+
+
+def ask_apk():
+    apk = Path(prompt("Input APK"))
+    while not apk.is_file():
+        apk = Path(prompt("APK not found; input APK"))
+    return apk
+
+
+def interactive_run():
+    apk = ask_apk()
+    out = Path(prompt("Output folder"))
+    server, model = choose_model(review.SERVER)
+    return ["run", str(apk), "--out", str(out), "--through", "report",
+            "--model-server", server, "--model", model]
+
+
+def write_apk_artifact(runtime, agent, path, apk, original, inventory_path, *inputs,
+                       callbacks=(), timeout=dex.JVM_TIMEOUT):
     if original != file_state(apk.stat()):
         raise dex.DexError("input_changed", f"APK changed before {agent}")
-    dex.write_artifact(runtime, agent, path, apk, inventory_path, *inputs)
+    dex.write_artifact(runtime, agent, path, apk, inventory_path, *inputs,
+                       callbacks=callbacks, timeout=timeout)
     try:
         if original != file_state(apk.stat()):
             raise dex.DexError("input_changed", f"APK changed during {agent}")
@@ -238,28 +338,35 @@ def manifest(apk, out, original, run_path, record, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="intent-hunter")
+    parser = argparse.ArgumentParser(
+        prog="intent-hunter",
+        description="Run the pipeline with intent-hunter APK --out DIR. "
+                    "See intent-hunter run --help for pipeline options.",
+    )
     parser.add_argument("--version", action="version", version=__version__)
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command")
     for name, help_text in (
-        ("run", "run the pipeline"),
+        ("run", "run the pipeline (default command)"),
         ("intake", "run only the intake agent"),
         ("manifest", "validate the APK and decode its manifest"),
         ("dex-index", "validate the APK and index its DEX members"),
     ):
         command = commands.add_parser(name, help=help_text)
-        command.add_argument("apk", type=Path)
-        command.add_argument("--out", type=Path, required=True, help="new output directory")
+        command.add_argument("apk", type=Path, nargs="?" if name == "run" else None)
+        command.add_argument("--out", type=Path, required=name != "run", help="new output directory")
         if name in ("run", "manifest"):
             command.add_argument("--apkanalyzer", type=Path, help="path to SDK apkanalyzer")
         if name in ("run", "dex-index"):
             command.add_argument("--jadx-jar", type=Path, help="path to the JADX distribution JAR")
+            add_jvm_options(command)
         if name == "run":
             command.add_argument("--through",
                                  choices=("manifest", "dex-index", "call-graph", "input-discovery",
                                           "value-flow", "local-review", "report"),
-                                 default="value-flow")
+                                 default="report")
             add_review_options(command)
+            command.add_argument("--activity", action="append",
+                                 help="exported activity to analyze; repeat or separate names with commas")
             command.add_argument("--callback", type=dex.callback, action="append",
                                  help="override default lifecycle callbacks, repeatable")
     command = commands.add_parser("components", help="inventory a decoded manifest")
@@ -270,6 +377,7 @@ def main():
     command.add_argument("component_inventory", type=Path)
     command.add_argument("--out", type=Path, required=True, help="new output directory")
     command.add_argument("--jadx-jar", type=Path, help="path to the JADX distribution JAR")
+    add_jvm_options(command)
     command.add_argument("--callback", type=dex.callback, action="append",
                          help="override default lifecycle callbacks, repeatable")
     for name, help_text in (
@@ -284,10 +392,15 @@ def main():
             command.add_argument("input_reads", type=Path)
         command.add_argument("--out", type=Path, required=True, help="new output directory")
         command.add_argument("--jadx-jar", type=Path, help="path to the JADX distribution JAR")
+        add_jvm_options(command)
+        if name == "value-flow":
+            command.add_argument("--activity", action="append",
+                                 help="exported activity to analyze; repeat or separate names with commas")
     command = commands.add_parser("dispatch", help="resolve call sites from a DEX index")
     command.add_argument("dex_index", type=Path)
     command.add_argument("--out", type=Path, required=True, help="new output directory")
     command.add_argument("--jadx-jar", type=Path, help="path to the JADX distribution JAR")
+    add_jvm_options(command)
     command = commands.add_parser("call-graph", help="traverse resolved calls from activity roots")
     command.add_argument("dispatch", type=Path)
     command.add_argument("activity_roots", type=Path)
@@ -307,7 +420,26 @@ def main():
     command.add_argument("--review-index", type=Path,
                          help="combined review index (default: artifacts/local-review/index.json if present)")
     command.add_argument("--out", type=Path, required=True, help="report output directory")
-    args = parser.parse_args()
+    raw = sys.argv[1:]
+    guided = not raw
+    if guided:
+        with progress.console(sys.stderr):
+            raw = interactive_run()
+    elif raw[0] not in commands.choices and raw[0] not in ("-h", "--help", "--version"):
+        raw = ["run", *raw]
+    args = parser.parse_args(raw)
+    if hasattr(args, "model_server"):
+        args.model_server = args.model_server or review.SERVER
+        args.model = args.model or review.MODEL
+    if args.command == "run" and sys.stdin.isatty():
+        args.apk = args.apk or ask_apk()
+        args.out = args.out or Path(prompt("Output folder"))
+    if (not guided and args.command == "run" and args.through in ("local-review", "report")
+            and sys.stdin.isatty()):
+        with progress.console(sys.stderr):
+            args.model_server, _ = model_choices(args.model_server)
+            if "--model" not in raw:
+                args.model_server, args.model = choose_model(args.model_server)
     if args.command in ("run", "activity-roots"):
         args.callback = tuple(dict.fromkeys(args.callback or dex.CALLBACKS))
     with progress.console(sys.stderr):
@@ -327,7 +459,7 @@ def execute(args):
             print(f"See local-review/{index} for pending queries", file=sys.stderr)
         return {"passed": 0, "pending": 1, "interrupted": 130}[status]
     except (components.ManifestError, dex.DexError, graph.GraphError, review.ReviewError, report.ReportError,
-            OSError) as error:
+            ValueError, OSError) as error:
         progress.stage(args.command, "failed")
         print(f"{args.command}: {error}", file=sys.stderr)
         return 1
@@ -358,12 +490,14 @@ def standalone(args):
         runtime = dex.runtime(args.jadx_jar)
         args.out.mkdir(parents=True)
         dex.write_artifact(runtime, "roots", args.out / "activity-roots.json",
-                           args.dex_index, args.component_inventory, callbacks=args.callback)
+                           args.dex_index, args.component_inventory, callbacks=args.callback,
+                           timeout=jvm_timeout(args))
         return "passed"
     if args.command == "dispatch":
         runtime = dex.runtime(args.jadx_jar)
         args.out.mkdir(parents=True)
-        dex.write_artifact(runtime, "dispatch", args.out / "dispatch.json", args.dex_index)
+        dex.write_artifact(runtime, "dispatch", args.out / "dispatch.json", args.dex_index,
+                           timeout=jvm_timeout(args))
         return "passed"
     if args.command == "call-graph":
         artifact = graph.build(args.dispatch, args.activity_roots, args.component_inventory)
@@ -376,10 +510,14 @@ def standalone(args):
         args.out.mkdir(parents=True)
         if args.command == "input-discovery":
             write_apk_artifact(runtime, "inputs", args.out / "input-reads.json",
-                               args.apk, original, args.apk_inventory, args.call_graph)
+                               args.apk, original, args.apk_inventory, args.call_graph,
+                               timeout=jvm_timeout(args))
         else:
+            activities = select_activities(args.call_graph, args.activity)
             write_apk_artifact(runtime, "value-flow", args.out / "value-flow.json",
-                               args.apk, original, args.apk_inventory, args.call_graph, args.input_reads)
+                               args.apk, original, args.apk_inventory, args.call_graph, args.input_reads,
+                               callbacks=activities,
+                               timeout=jvm_timeout(args))
         return "passed"
     raise ValueError(f"Unknown standalone command {args.command}")
 

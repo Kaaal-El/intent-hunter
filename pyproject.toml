@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "intent-hunter"
+version = "0.1.0"
+description = "Static Android APK Intent analysis"
+requires-python = ">=3.9"
+
+[project.scripts]
+intent-hunter = "intent_hunter.__main__:main"
+
+[tool.setuptools]
+packages = ["intent_hunter"]
+
+[tool.setuptools.package-data]
+intent_hunter = ["*.java"]

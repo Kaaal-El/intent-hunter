@@ -41,6 +41,7 @@ def load_annotations(index_path, out, apk_hash, chains):
         raise ReportError("Expected a version 1 combined review index for this APK")
 
     annotations = defaultdict(list)
+    skipped_requests = defaultdict(list)
     seen = set()
     covered = defaultdict(set)
     counts = Counter()
@@ -65,6 +66,12 @@ def load_annotations(index_path, out, apk_hash, chains):
             result = {"status": status, "artifact": None}
             if status == "pending":
                 result["diagnostic"] = entry["diagnostic"]
+            if "model_request" in entry:
+                request = entry["model_request"]
+                if (agent != "behavior" or status != "pending" or path is None
+                        or type(request) is not int or not 1 <= request <= index["model_request_count"]):
+                    raise ReportError(f"Invalid model request number for {chain_id}/{number}")
+                result["model_request"] = request
             if path is not None:
                 match = re.fullmatch(rf"{chain_id}/{number}/{agent}-([0-9a-f]{{64}})\.json", path)
                 if not match:
@@ -86,8 +93,14 @@ def load_annotations(index_path, out, apk_hash, chains):
                 if status == "passed":
                     result.update(review.validate(saved["result"], agent, allowed))
                     counts[source] += 1
-                elif saved["diagnostic"] != result["diagnostic"]:
+                elif (saved["diagnostic"] != result["diagnostic"]
+                      or saved.get("model_request") != result.get("model_request")):
                     raise ReportError(f"Mismatched pending diagnostic in {path}")
+            if "model_request" in result:
+                skipped_requests[result["model_request"]].append({
+                    "component": job["component"], "read_id": job["read_id"], "window": number,
+                    "diagnostic": result["diagnostic"], "artifact": result["artifact"],
+                })
             counts[status] += 1
             window["results"][agent] = result
         annotations[chain_id].append(window)
@@ -106,7 +119,10 @@ def load_annotations(index_path, out, apk_hash, chains):
     return {"status": status, "model": index["model"], "index": relative(index_path, out),
             "windows": len(seen), "passed_queries": counts["passed"],
             "pending_queries": counts["pending"], "static_results": counts["static"],
-            "model_results": counts["model"]}, annotations
+            "model_results": counts["model"], "skipped_model_requests": [
+                {"request": number, "skipped_windows": skipped_requests[number]}
+                for number in sorted(skipped_requests)
+            ]}, annotations
 
 
 def segment_key(segment):
@@ -163,9 +179,13 @@ def uses_from(reader, segments):
 
 def coverage_for(flow, methods, edges, roots):
     coverage = review.index_by(flow["root_coverage"], "component")
-    if coverage.keys() != roots.keys():
+    focused = flow.get("scope") == "incoming_activity_intents"
+    if ((not focused and coverage.keys() != roots.keys())
+            or (focused and not coverage.keys() <= roots.keys())):
         raise ReportError("Call graph and value-flow coverage roots differ")
     for component, root in roots.items():
+        if component not in coverage:
+            continue
         recorded = coverage[component]
         if (root["traversal_status"] != "complete"
                 or any(method not in methods for method in root["reachable_method_ids"])
@@ -325,6 +345,23 @@ def render_uses(root, reader, evidence):
             yield f"- {label}"
 
 
+def render_behavior(root):
+    seen = set()
+    for window in root["review"]:
+        behavior = window["results"]["behavior"]
+        if behavior["status"] != "passed" or behavior.get("source") != "model":
+            continue
+        for claim in behavior["claims"]:
+            category = claim["category"].capitalize()
+            statement = " ".join(claim["statement"].split())
+            key = category, statement
+            if key in seen:
+                continue
+            seen.add(key)
+            escaped = re.sub(r"[\\`*_\[\]<>~&]", r"\\\g<0>", statement)
+            yield f"- **{category}** {escaped} ({link('Evidence', behavior['artifact'])})"
+
+
 def render(artifact):
     inputs = artifact["inputs"]
     linked = sum(bool(item["roots"]) for item in inputs)
@@ -369,6 +406,9 @@ def render(artifact):
             else:
                 lines.extend(["", "No downstream use was identified."])
             lines.append("")
+            explanations = list(render_behavior(root))
+            if explanations:
+                lines.extend(["**Local model observations**", "", *explanations, ""])
             if "review_chain" in root:
                 lines.extend([link("Review evidence", root["review_chain"]), ""])
 
@@ -391,6 +431,17 @@ def render(artifact):
             lines.append(f"- {index} has {pending} pending {queries}.")
         else:
             lines.append(f"- {index} completed.")
+    skipped = summary.get("skipped_model_requests", [])
+    if skipped:
+        lines.extend(["", "## Model request errors", ""])
+        for request in skipped:
+            lines.append(f"- **Request {request['request']}**")
+            by_error = defaultdict(list)
+            for window in request["skipped_windows"]:
+                label = f"{window['component']} · {window['read_id']} · window {window['window']}"
+                by_error[window["diagnostic"]].append(link(code(label), window["artifact"]))
+            for error, windows in by_error.items():
+                lines.append(f"  - {code(error)}. Skipped {', '.join(windows)}.")
     return "\n".join(lines).rstrip() + "\n"
 
 

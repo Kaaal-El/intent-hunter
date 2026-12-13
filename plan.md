@@ -2,7 +2,7 @@
 
 ## Current status
 
-Stages 1 through 7 and Stage 8 report assembly are complete. Stage 8 fixture-wide live model verification is open.
+Stages 1 through 8 and the guided one-command CLI are complete. Stage 8 fixture verification passed with the configured live model and with the model unavailable.
 
 ## Goal and scope
 
@@ -23,6 +23,11 @@ A local CLI runs one agent per task in dependency order. Each agent is individua
 
 ### CLI progress and stage logs
 
+- [x] Make `run` the default when the CLI receives an APK path or pipeline options. Python 3.9 CLI checks verified identical arguments for both forms, the default report endpoint, guided prompts, standalone routing, help, and version. Both forms produced byte-identical intake and manifest artifacts for the multidex fixture using an `apkanalyzer` test double. The full suite was unavailable in this checkout. The sandbox left empty ignored scratch directories.
+
+- [x] Fixed Stage 7 model window counts. The original timeout check paused the bar at 4/6. The request failure handling verified below supersedes that pause behavior.
+
+- [x] Redesign interactive stderr rendering. Number stages, show compact status icons and elapsed time, align progress details, and keep activity/model prompts readable on stderr. The selected model is echoed before analysis starts.
 - [x] Stage entry and outcome logs go to stderr. Python and JVM work report counts. SDK and local-model waits show elapsed time. All 21 tests passed with the Android SDK and JADX. Checks covered interactive rendering, redirected stderr, stage ordering, failed intake, pending model review, and byte-identical pipeline and standalone artifacts.
 - [x] Plan deduplicated behavior batches before inference and spool input packets to a temporary file. Show the fixed batch total, percentage, and request attempt. The fixture test double advanced from 0% to 100% across seven planned batches. Retry and terminal wait checks kept the denominator fixed. All 26 tests passed with the Android SDK and JADX.
 
@@ -79,6 +84,12 @@ Expanded the default activity entries to include construction, additional lifecy
 
 ### 7. Local AI review
 
+- [x] Removed the default model inference socket timeout. CLI checks with a mock transport verified that omission and zero pass an unlimited timeout, positive values pass through in seconds, and invalid values are rejected. A simulated socket timeout still produces the model request diagnostic. Model discovery retains its five-second timeout. The `test4` model run was not repeated.
+
+- [x] Diagnosed the incomplete `test4` review. The index and result artifacts show 18 successful model requests, a timeout on request 19, and 21 planned requests left unsubmitted by the earlier pause behavior. Static analysis and report assembly passed. The timeout aligned with the 90-second default, but the run artifacts do not establish why the model server stalled.
+
+- [x] Stage 7 advances after a submitted request fails, retains valid results from partial responses, and records skipped windows in Markdown and JSON. A Python 3.9.6 CLI fixture with a simulated model transport verified five numbered requests through completion. It covered a timeout, HTTP 500, a partial response, a model error, and a later success. Both reports identified the seven skipped windows. Repeated rendering matched byte for byte, legacy indexes still rendered, and resuming reused successful windows. A separate check verified the host memory pause before submission. Fixture-wide live model verification remains open in Stage 8.
+
 - [x] Optimized Stage 7 and verified memory safeguards. The old planner would submit 180 requests on the Stage 6 fixture. The test double used 10 requests with single-window behavior review and 7 with batching. The live batched run completed 98 windows in 9 requests and 88.6 seconds, including retries. A focused live check recovered the fixture's Boolean branch and `1L` addition with the expected citations. All 25 tests passed with the Android SDK and JADX, including partial-response retries, host memory pressure, model memory errors, context overload, and request and response size limits.
 
 The agreed server URL is `http://127.0.0.1:1234`. An earlier sandbox request to `/v1/models` returned HTTP 403 with `not_allowed_local`. The current Codex shell reached it with HTTP 200 and received four model IDs. A request to `/v1/chat/completions` using `qwen/qwen3.5-9b` returned `OK` with finish reason `stop`. The adapter also received and validated structured fixture responses from both review agents.
@@ -115,10 +126,15 @@ Stage 5 currently tracks receiver origin within each method, so a helper paramet
 
 ### 8. Report and end-to-end verification
 
-Status: the SDK-backed suite passed all 29 tests. The Stage 6 fixture produced both reports with completed review from a test double and with review pending against an unavailable server. Checks verified linked calls, alias coverage, cross-file citations, invalid citation rejection, static-only reports in a separate directory, and byte-identical pipeline and standalone reports for the same artifacts. The multidex fixture completed with zero reads and zero model requests. The live run against the configured loopback server was blocked by the sandbox, so fixture-wide verification with `qwen/qwen3.5-9b` remains open.
+Status: report assembly and fixture acceptance are complete. The Stage 6 fixture passed report assembly with `qwen/qwen3.5-9b` and with the model unavailable. Both reports reproduced byte for byte from the saved artifacts. Earlier SDK-backed checks covered alias and call references, invalid citation rejection, static-only reports, focused-root coverage, and a multidex fixture with zero reads.
+
+Guided and interactive explicit-run model selection now runs inside the progress console, so the available model list renders before the selection prompt.
+
+Stage 7 progress now separates review windows from model batches and records both counts in `local-review/index.json`.
 
 - [x] **Report assembly agent · validation and rendering.** Write `intent-usage.json` and `report.md` with representative root-to-use paths, evidence references, and coverage gaps.
-- [ ] **Pass check.** Run the fixture through the CLI with and without the local model. Verify cross-file references, consistent deterministic output for the same input and settings, and accurate stage status when coverage is partial.
+- [x] **Show behavior explanations in Markdown.** List distinct validated local-model claims beside each input trace and link each claim to the supporting review result. Focused checks passed for Markdown escaping and repeated claims. Live fixture replay displayed the Boolean branch and the `String.trim()` transformation with working evidence links. The JSON report remained byte-identical after the Markdown change.
+- [x] **Pass check.** The Stage 6 fixture ran through the default CLI with Android SDK Command-Line Tools 24.0, JADX 1.5.7, and the Android Studio JDK. The live model reviewed 14 windows in seven requests, and all eight stages passed. With the model unavailable, Stage 7 recorded 14 pending queries and Stage 8 still passed and wrote both reports. Static artifacts matched across runs. Report replay verified all Markdown links, review citations, and byte-identical output for each saved run.
 - [x] **Show consumer calls in Markdown.** In `runs/app-report-20261212-203034`, Stage 6 tracked the URL argument at `WebView.loadUrl(String)`. The Markdown grouped evidence by caller and omitted the target. The report now shows the declared target, call site, argument words, and evidence IDs. All 29 tests passed, including coverage for modeled and external calls. Replayed the saved analysis into `runs/app-report-20261212-203034-rendered` and verified the redelivery entry, the tracked call at offset 67, matching static evidence, and byte-identical repeated output. The saved model review still has one pending query.
 - [x] **Shorten Markdown paths.** Present entry callbacks, input reads, and downstream uses in Java style. Keep full descriptors and review evidence in linked JSON. All 30 tests passed. The saved WebView run rendered in 27 lines instead of 128. Repeated rendering matched byte for byte, and the evidence JSON matched the previous rendering. The saved trace has a query-parameter call signature but no literal argument for that call, so Markdown displays `Uri.getQueryParameter(String)`.
 
@@ -199,3 +215,14 @@ The earlier Stage 6 based whole-APK experiment was removed at the user's request
 | Verified | Pipeline overview in usage documentation. | README now shows each stage, its purpose, and primary output in a compact pipeline table. |
 | Verified | Setup and local AI configuration in usage documentation. | README now lists Python and external tool requirements, virtual-environment setup, model defaults, override flags, and pending-review behavior. |
 | Verified | Default report-stage execution command in usage documentation. | README commands omit `--through report`; the default run reaches report assembly. |
+| Implemented | Guided one-command CLI. | No-argument `python3 -m intent_hunter` asks for APK, output folder, fallback host, and a model selected from `/v1/models`; default pipeline reaches report. |
+| Verified | Guided CLI. | Python compilation and all 30 tests passed. Generated-folder cleanup was attempted, but filesystem permissions blocked deletion; ignored artifacts remain outside tracked source. |
+| Implemented | Installable console command. | Added `pyproject.toml`; `pipx install .` exposes `intent-hunter` in PATH and packages `DexStage.java`. |
+| Verified | Local install verification. | Reinstalled with `pipx install .`; `/Users/bgajera@netspi.com/.local/bin/intent-hunter` resolves in PATH and reports version `0.1.0`. |
+| Updated | Installation documentation. | README now documents fresh `pipx` reinstall and clean `pip` virtual-environment installation. |
+| Fixed | Model-host preflight. | Interactive `run` now checks `/v1/models` before review and asks for another host when default or supplied host is unavailable. |
+| Verified | Packaging hygiene. | Ignored generated `*.egg-info/` metadata; Python compilation, CLI version, and diff checks pass. |
+| Verified | Complete interactive argument handling. | Explicit `run` commands now prompt for missing APK/output/model values and validate missing or unreachable model hosts. All 30 tests pass. |
+| Fixed | Large-APK JVM timeout. | Removed the fixed 180-second cap. JVM stages run until completion by default; `--jvm-timeout N` enables an explicit cap. All 30 tests pass. |
+| Implemented | Value-flow activity selection. | Terminal runs select one or more exported activity roots, with `a` for all; `--activity` supports scripted selection. JVM value flow filters graph methods and roots before analysis. Fixture selection verified with one root; all 30 tests pass. |
+| Updated | Multi-activity selection before Stage 6. | Selection now occurs after Stage 5 and before Stage 6 status starts. Scripted runs accept repeated or comma-separated `--activity` values, deduplicate them, and reject unknown or empty selections. |
