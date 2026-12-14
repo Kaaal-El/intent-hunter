@@ -23,13 +23,14 @@ OUTPUTS = {
 STAGES = tuple(OUTPUTS)
 PATH_OPTIONS = {"apkanalyzer", "jadx_jar", "review_snippets"}
 REVIEW_OPTIONS = (
-    "model_server", "model", "model_timeout", "prompt_bytes", "batch_size", "context_tokens",
+    "model_server", "model", "no_model", "model_timeout", "prompt_bytes", "batch_size", "context_tokens",
     "min_free_memory_percent", "review_snippets",
 )
 OPTIONS = ("apkanalyzer", "jadx_jar", "jvm_timeout", "callback", "activity", *REVIEW_OPTIONS)
 STATUSES = {"pending", "running", "passed", "failed", "blocked", "interrupted"}
 ALL_ACTIVITIES = "all"
 VALUE_FLOW_REVISION = 2
+REPORT_REVISION = 1
 
 
 @contextmanager
@@ -132,6 +133,8 @@ def restore_options(folder, record, args):
         if name in saved and name not in getattr(args, "explicit_options", ()):
             value = saved[name]
             setattr(args, name, Path(value) if value is not None and name in PATH_OPTIONS else value)
+    if args.no_model:
+        args.model = None
     if args.activity and "activity" not in getattr(args, "explicit_options", ()):
         try:
             roots = read_json(folder / "activity-roots.json")
@@ -199,6 +202,10 @@ def first_unfinished(folder, record, saved_options, requested_options, through="
     preserved = {}
     for stage in STAGES[:STAGES.index(through) + 1]:
         if record["stages"][stage] != "passed":
+            return stage, preserved
+        if stage == "local_review" and saved_options.get("no_model", False) != requested_options["no_model"]:
+            return stage, preserved
+        if stage == "report" and (old is None or old.get("report_revision") != REPORT_REVISION):
             return stage, preserved
         if stage == "value_flow":
             if old is None or old.get("value_flow_revision") != VALUE_FLOW_REVISION:

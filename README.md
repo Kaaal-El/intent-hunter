@@ -39,7 +39,9 @@ Open `runs/app/report.html`. Run `intent-hunter` on its own for guided setup.
 <details>
 <summary><strong>Use a local model</strong></summary>
 
-Choose a model in the terminal or pass `--model MODEL_ID` in a script. Model review adds evidence-linked explanations through an OpenAI-compatible loopback server. The server defaults to `http://127.0.0.1:1234` and can be changed with `--model-server`.
+Choose a model in the terminal or pass `--model MODEL_ID` in a script. Model review adds evidence-linked behavior summaries beside input traces in `report.html`. The OpenAI-compatible loopback server defaults to `http://127.0.0.1:1234` and can be changed with `--model-server`.
+
+If discovery finds no models, enter another local server URL or press Enter for static review. You can also choose `0` from the model list to skip AI review.
 
 A noninteractive run still writes both reports if model-dependent review is pending. It exits with status `1`.
 
@@ -48,12 +50,10 @@ A noninteractive run still writes both reports if model-dependent review is pend
 <details>
 <summary><strong>Generate a report without a model</strong></summary>
 
-Use a fresh output directory to run static analysis and render the results:
+Pass `--no-model` to bypass model discovery and generate the report with static review:
 
 ```sh
-intent-hunter path/to/app.apk --out runs/static \
-  --activity all --through value-flow
-intent-hunter report runs/static --out runs/static
+intent-hunter path/to/app.apk --out runs/static --activity all --no-model
 ```
 
 </details>

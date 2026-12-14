@@ -35,6 +35,8 @@ def record_stage(run_path, record, stage, status):
         )
         if stage == "value_flow":
             record["checkpoint"]["value_flow_revision"] = checkpoint.VALUE_FLOW_REVISION
+        if stage == "report":
+            record["checkpoint"]["report_revision"] = checkpoint.REPORT_REVISION
     record["stages"][stage] = status
     write_json(run_path, record)
     progress.stage(stage, status)
@@ -281,7 +283,8 @@ def run_review(folder, args, questions=tuple(review.QUESTIONS), expected_hash=No
     client = review.LocalModel(args.model_server, args.model, args.model_timeout,
                                args.context_tokens, args.min_free_memory_percent)
     snippets = review.load_snippets(args.review_snippets) if args.review_snippets else None
-    return review.run(folder, args.out, client, questions, args.prompt_bytes, expected_hash, snippets, args.batch_size)
+    return review.run(folder, args.out, client, questions, args.prompt_bytes, expected_hash, snippets,
+                      args.batch_size, static_only=getattr(args, "no_model", False))
 
 
 def add_review_options(command):
@@ -426,25 +429,35 @@ def model_choices(server):
         try:
             return server, review.model_ids(server)
         except review.ReviewError:
-            server = prompt(f"LLM host URL ({server} unavailable)")
+            progress.log(f"\n  No models available at {server}.")
+            sys.stderr.write("  Local server URL (Enter to skip AI review): ")
+            sys.stderr.flush()
+            server = input().strip()
+            if not server:
+                return None, ()
 
 
 def choose_model(server):
     server, models = model_choices(server)
+    if not models:
+        return None, None
     progress.log("\n  Available local models")
     for index, model in enumerate(models, 1):
         progress.log(f"    {index}) {model}")
+    progress.log("    0) Skip AI review")
     while True:
         choice = prompt("Select model number")
         try:
             index = int(choice)
+            if index == 0:
+                return None, None
             if not 1 <= index <= len(models):
                 raise ValueError
             selected = models[index - 1]
             progress.log(f"  Selected model: {selected}")
             return server, selected
         except ValueError:
-            progress.log(f"  ! Choose 1-{len(models)}.")
+            progress.log(f"  ! Choose 0-{len(models)}.")
 
 
 def ask_apk():
@@ -460,8 +473,10 @@ def interactive_run():
     if has_saved_run(out):
         return ["run", str(apk), "--out", str(out)]
     server, model = choose_model(review.SERVER)
-    return ["run", str(apk), "--out", str(out), "--through", "report",
-            "--model-server", server, "--model", model]
+    command = ["run", str(apk), "--out", str(out)]
+    if model is None:
+        return [*command, "--no-model"]
+    return [*command, "--model-server", server, "--model", model]
 
 
 def write_apk_artifact(runtime, agent, path, apk, original, inventory_path, *inputs,
@@ -550,6 +565,8 @@ def main():
                                           "value-flow", "local-review", "report"),
                                  default="report")
             add_review_options(command)
+            command.add_argument("--no-model", action="store_true",
+                                 help="skip model discovery and use static review only")
             command.add_argument("--activity", action="append",
                                  help="eligible activity names (repeat or comma-separate), or all")
             command.add_argument("--callback", type=dex.callback, action="append",
@@ -625,6 +642,8 @@ def main():
     if args.verbose and args.quiet:
         parser.error("--verbose and --quiet are mutually exclusive")
     if args.command == "run":
+        if args.no_model and args.model is not None:
+            parser.error("--no-model and --model are mutually exclusive")
         if sys.stdin.isatty() and args.out is None:
             if not args.resume:
                 args.apk = args.apk or ask_apk()
@@ -643,15 +662,22 @@ def main():
                 flag = token[2:].split("=", 1)[0].replace("-", "_")
                 matches = [name for name in checkpoint.OPTIONS if name.startswith(flag)]
                 args.explicit_options.add(matches[0] if len(matches) == 1 else flag)
+        if "model" in args.explicit_options:
+            args.explicit_options.add("no_model")
     if hasattr(args, "model_server"):
         args.model_server = args.model_server or review.SERVER
     if (not guided and args.command == "run" and args.through in ("local-review", "report")
-            and not args.resume and sys.stdin.isatty()):
+            and not args.resume and not args.no_model and sys.stdin.isatty()):
         with progress.console(sys.stderr, plain=args.plain, verbose=args.verbose, quiet=args.quiet):
             if args.model is None:
-                args.model_server, args.model = choose_model(args.model_server)
+                server, args.model = choose_model(args.model_server)
             else:
-                args.model_server, _ = model_choices(args.model_server)
+                server, _ = model_choices(args.model_server)
+            if server is None:
+                args.no_model = True
+                args.model = None
+            else:
+                args.model_server = server
     if args.command == "activity-roots" or (args.command == "run" and not args.resume):
         args.callback = tuple(dict.fromkeys(args.callback or dex.CALLBACKS))
     with progress.console(sys.stderr, plain=args.plain, verbose=args.verbose, quiet=args.quiet):

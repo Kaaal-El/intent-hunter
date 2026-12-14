@@ -590,9 +590,29 @@ pre { margin:0; font: .875rem/1.55 ui-monospace,SFMono-Regular,Consolas,monospac
 .destination { color:var(--purple); background:var(--purple-bg); font-weight:650; }
 .uncertain { color:var(--amber); background:var(--amber-bg); }
 .destination.uncertain { color:var(--purple); border-inline-end:.2em solid var(--amber); }
+.ai-summary { margin-top:1rem; overflow-wrap:anywhere; }
+.ai-summary ul { margin:.35rem 0 0; }
 </style>
 </head>
 <body><main>"""
+
+
+def render_ai_summary(windows):
+    observations = {}
+    for window in windows:
+        result = window["results"]["behavior"]
+        if result["status"] != "passed" or result["source"] != "model":
+            continue
+        for claim in result["claims"]:
+            observations.setdefault((claim["category"].capitalize(), claim["statement"]), result["artifact"])
+        for unknown in result["unknowns"]:
+            observations.setdefault(("Unknown", unknown), result["artifact"])
+    if observations:
+        yield '<details class="ai-summary" open><summary>AI behavior summary</summary><ul>'
+        for (category, statement), artifact in observations.items():
+            citation = link("Review evidence", artifact)
+            yield f"<li><strong>{escape(category)}</strong> · {escape(statement)} ({citation})</li>"
+        yield "</ul></details>"
 
 
 def render_input(read, root, evidence, annotations):
@@ -604,7 +624,9 @@ def render_input(read, root, evidence, annotations):
     for text, tone in input_tree(read, root, evidence, annotations):
         escaped = escape(text)
         rendered.append(f'<span class="{tone}">{escaped}</span>' if tone else escaped)
-    yield "<pre><code>" + "\n".join(rendered) + "</code></pre></article>"
+    yield "<pre><code>" + "\n".join(rendered) + "</code></pre>"
+    yield from render_ai_summary(root["review"])
+    yield "</article>"
 
 
 def render(artifact):
@@ -661,8 +683,12 @@ def render(artifact):
         if pending:
             queries = "query" if pending == 1 else "queries"
             lines.append(f"<li>{index} has {pending} pending {queries}. Diagnostics are in the evidence JSON.</li>")
+        elif summary["model"] is None:
+            lines.append(f'<li>{link("Static review", summary["index"])} completed.</li>')
+        elif not summary["model_results"]:
+            lines.append(f"<li>{index} completed with static results only.</li>")
         else:
-            lines.append(f"<li>{index} completed.</li>")
+            lines.append(f"<li>{index} completed using <code>{escape(summary['model'])}</code>.</li>")
     lines.append("</ul></section></main></body></html>")
     return "\n".join(lines) + "\n"
 

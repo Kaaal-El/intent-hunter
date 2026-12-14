@@ -4,6 +4,9 @@
 
 Stages 1 through 8 and the guided one-command CLI are complete. Stage 8 fixture verification passed with the configured live model and with the model unavailable.
 
+- [x] **Make local model selection optional.** Terminal-input checks covered no models, a replacement loopback URL, Enter to skip, `0` at the model menu, and `--no-model` without discovery. The APK fixture replay completed static review with zero model requests, preserved Stages 1–6, and resumed in both directions between static and model review.
+- [x] **Show AI behavior summaries in HTML.** The fixture replay verified accepted claims and unknowns, escaped model text, and working evidence links. Rendering checks covered duplicate observations and partial review. A pre-change checkpoint regenerated the HTML from saved review results without repeating Stage 7. Model responses used a test double.
+
 - [x] **List a local LLM in the README requirements.** Verified the optional model review entry against the loopback server validation and chat completions endpoint. The documented static-only workflow remains available.
 
 - [x] **Improve the GitHub README layout.** Put the quick start first, used tables for requirements and reports, and grouped optional workflows in expandable sections. Verified the rendered Markdown tables and sections locally, resolved the heading links, checked shell syntax, and parsed the CLI examples against the current command.

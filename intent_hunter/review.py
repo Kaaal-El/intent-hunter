@@ -94,7 +94,9 @@ def model_ids(server, timeout=5):
     except (URLError, OSError, HTTPException, UnicodeError, json.JSONDecodeError) as error:
         raise ModelUnavailable(f"Model list request failed: {error}") from error
     models = payload.get("data") if isinstance(payload, dict) else None
-    ids = [item.get("id") for item in models or () if isinstance(item, dict) and item.get("id")]
+    if not isinstance(models, list):
+        models = []
+    ids = [item["id"] for item in models if isinstance(item, dict) and nonblank(item.get("id"))]
     if not ids:
         raise ModelUnavailable("Model server returned no models")
     return tuple(ids)
@@ -374,8 +376,9 @@ def evidence_rows(packet):
     return {row["id"]: row for segment in packet["segments"] for row in segment["evidence"]}
 
 
-def static_review(packet, question):
+def static_review(packet, question, static_only=False):
     rows = evidence_rows(packet)
+    unknowns = [packet["boundary"]] if packet.get("boundary") else []
     if question == "behavior":
         getter = packet["read"].get("getter", "")
         default_getter = re.search(
@@ -385,9 +388,10 @@ def static_review(packet, question):
         if any(row.get("jadx_snippet") or row["operation"] in {"derived_instruction", "modeled_call", "modeled_return"}
                or (row["operation"] == "instruction" and row.get("role") == "consumer")
                or (row["operation"] == "input_read" and default_getter) for row in rows.values()):
-            return None
+            if not static_only:
+                return None
+            unknowns.append("This window needs interpretation. AI review was skipped.")
     roles = defaultdict(list)
-    unknowns = [packet["boundary"]] if packet.get("boundary") else []
     for segment in packet["segments"]:
         if segment.get("boundary"):
             unknowns.append(segment["boundary"])
@@ -800,7 +804,7 @@ class ReviewBatches:
 
 
 def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, expected_hash=None,
-        snippets=None, batch_size=BATCH_SIZE):
+        snippets=None, batch_size=BATCH_SIZE, *, static_only=False):
     if budget <= 0 or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise ReviewError(f"Use a positive prompt byte budget and batch size from 1 to {MAX_BATCH_SIZE}")
     graph, reads, flow = load_inputs(folder, expected_hash)
@@ -837,7 +841,7 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
                            "read_id": metadata["read"]["id"], "results": {}}
                     jobs.append(job)
                     for question in questions:
-                        static = static_review(packet, question)
+                        static = static_review(packet, question, static_only=static_only)
                         if static is not None:
                             signature = fingerprint(["static-v1", question, packet, static])
                             destination = window_destination(job, packet, question, signature, "static")
