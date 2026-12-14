@@ -28,6 +28,8 @@ REVIEW_OPTIONS = (
 )
 OPTIONS = ("apkanalyzer", "jadx_jar", "jvm_timeout", "callback", "activity", *REVIEW_OPTIONS)
 STATUSES = {"pending", "running", "passed", "failed", "blocked", "interrupted"}
+ALL_ACTIVITIES = "all"
+VALUE_FLOW_REVISION = 2
 
 
 @contextmanager
@@ -81,7 +83,10 @@ def load(folder):
 
 
 def activities(values):
-    return list(dict.fromkeys(part.strip() for value in values or () for part in value.split(",") if part.strip()))
+    names = list(dict.fromkeys(part.strip() for value in values or () for part in value.split(",") if part.strip()))
+    if ALL_ACTIVITIES in names and len(names) > 1:
+        raise ValueError("Use --activity all by itself")
+    return names
 
 
 def options(args):
@@ -188,7 +193,6 @@ def first_unfinished(folder, record, saved_options, requested_options, through="
     overrides = {
         "manifest": ("apkanalyzer",),
         "dex_index": ("callback", "jadx_jar"),
-        "value_flow": ("activity",),
         "local_review": ("model_server", "model", "prompt_bytes", "context_tokens",
                          "review_snippets", "snippets_sha256"),
     }
@@ -196,6 +200,17 @@ def first_unfinished(folder, record, saved_options, requested_options, through="
     for stage in STAGES[:STAGES.index(through) + 1]:
         if record["stages"][stage] != "passed":
             return stage, preserved
+        if stage == "value_flow":
+            if old is None or old.get("value_flow_revision") != VALUE_FLOW_REVISION:
+                return stage, preserved
+            requested = requested_options["activity"]
+            if requested == [ALL_ACTIVITIES]:
+                roots = read_json(folder / "activity-roots.json")["roots"]
+                if ("activity" not in saved_options
+                        or set(saved_options["activity"] or ()) != {root["component"] for root in roots}):
+                    return stage, preserved
+            elif "activity" in saved_options and saved_options["activity"] != requested:
+                return stage, preserved
         if any(name in saved_options and saved_options[name] != requested_options[name]
                for name in overrides.get(stage, ())):
             return stage, preserved

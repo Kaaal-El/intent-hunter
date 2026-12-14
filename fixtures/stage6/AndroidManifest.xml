@@ -6,5 +6,6 @@
         <activity-alias android:name=".FlowAlias" android:targetActivity=".FlowActivity"
             android:exported="true" />
         <activity android:name=".OtherActivity" android:exported="true" />
+        <activity android:name=".FrameworkOverrideActivity" android:exported="true" />
     </application>
 </manifest>

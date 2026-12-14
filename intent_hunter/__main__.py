@@ -33,6 +33,8 @@ def record_stage(run_path, record, stage, status):
         record["checkpoint"]["artifacts"][stage] = checkpoint.artifact_hashes(
             run_path.parent, stage, record["apk"]["sha256"],
         )
+        if stage == "value_flow":
+            record["checkpoint"]["value_flow_revision"] = checkpoint.VALUE_FLOW_REVISION
     record["stages"][stage] = status
     write_json(run_path, record)
     progress.stage(stage, status)
@@ -105,6 +107,8 @@ def run(apk, out, args):
                 record["diagnostics"] = [item for item in record["diagnostics"] if item["stage"] not in invalid]
                 record["checkpoint"] = {"version": 1, "apk_path": str(apk.resolve()),
                                         "options": requested, "artifacts": preserved}
+                if "value_flow" in preserved:
+                    record["checkpoint"]["value_flow_revision"] = checkpoint.VALUE_FLOW_REVISION
                 write_json(run_path, record)
         else:
             record = {
@@ -308,17 +312,18 @@ def select_activities(call_graph, requested=()):
         raise ValueError("Rebuild call-graph.json with the current activity eligibility rules")
     names = tuple(root["component"] for root in artifact["roots"])
     if requested:
-        requested = tuple(name.strip() for item in requested for name in item.split(",") if name.strip())
+        selected = checkpoint.activities(requested)
+        if selected == [checkpoint.ALL_ACTIVITIES]:
+            return names
         exclusions = {row["component"]: row["reason"] for row in artifact["excluded_activities"]}
-        for name in requested:
+        for name in selected:
             if name in exclusions:
                 raise ValueError(f"Activity {name} is ineligible because {exclusions[name]}")
             if name not in names:
                 raise ValueError(f"Unknown activity: {name}")
-        selected = tuple(dict.fromkeys(requested))
         if not selected:
             raise ValueError("At least one activity name is required")
-        return selected
+        return tuple(selected)
     if not names or not sys.stdin.isatty():
         return names
     with progress.suspend():
@@ -540,7 +545,7 @@ def main():
                                  default="report")
             add_review_options(command)
             command.add_argument("--activity", action="append",
-                                 help="eligible activity to analyze; repeat or separate names with commas")
+                                 help="eligible activity names (repeat or comma-separate), or all")
             command.add_argument("--callback", type=dex.callback, action="append",
                                  help="override default lifecycle callbacks, repeatable")
     command = commands.add_parser("components", help="inventory a decoded manifest")
@@ -569,7 +574,7 @@ def main():
         add_jvm_options(command)
         if name == "value-flow":
             command.add_argument("--activity", action="append",
-                                 help="eligible activity to analyze; repeat or separate names with commas")
+                                 help="eligible activity names (repeat or comma-separate), or all")
     command = commands.add_parser("dispatch", help="resolve call sites from a DEX index")
     command.add_argument("dex_index", type=Path)
     command.add_argument("--out", type=Path, required=True, help="new output directory")

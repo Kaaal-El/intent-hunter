@@ -6,7 +6,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.util.Log;
 
-public class FlowActivity extends Activity {
+public class FlowActivity extends DispatchActivity implements FlowDefaultRead {
     private String remembered;
     private String other;
 
@@ -69,6 +69,16 @@ public class FlowActivity extends Activity {
         Log.i("start", currentIntent().getStringExtra("start"));
     }
 
+    @Override
+    void readLaunchExtra(int first, int second, int third, int fourth, int fifth) {
+        Log.i("dispatch", getIntent().getStringExtra("flow_dispatch"));
+    }
+
+    @Override
+    void readReturnedExtra() {
+        Log.i("dispatch", getIntent().getStringExtra("flow_returned_dispatch"));
+    }
+
     private Intent currentIntent() {
         return getIntent();
     }
@@ -107,10 +117,89 @@ public class FlowActivity extends Activity {
     }
 }
 
-class OtherActivity extends Activity {
+abstract class DispatchActivity extends Activity implements DefaultRead {
+    @Override
+    protected void onStart() {
+        super.onStart();
+        readFrom(this);
+        readDefault(this);
+        readReturned(passThrough(this));
+        readFrameworkIntent(this);
+        readAfterCast(this);
+    }
+
+    private static void readFrom(DispatchActivity activity) {
+        activity.readLaunchExtra(1, 2, 3, 4, 5);
+    }
+
+    private static void readDefault(DefaultRead activity) {
+        activity.readDefaultExtra(1, 2, 3, 4, 5);
+    }
+
+    private static DispatchActivity passThrough(DispatchActivity activity) {
+        return activity;
+    }
+
+    private static void readReturned(DispatchActivity activity) {
+        activity.readReturnedExtra();
+    }
+
+    private static void readFrameworkIntent(DispatchActivity activity) {
+        Log.i("framework", activity.getIntent().getStringExtra("framework_dispatch"));
+    }
+
+    private static void readAfterCast(DispatchActivity activity) {
+        try {
+            Log.i("dispatch", ((FlowActivity) activity).getIntent().getStringExtra("cast_dispatch"));
+        } catch (ClassCastException ignored) {
+        }
+    }
+
+    abstract void readLaunchExtra(int first, int second, int third, int fourth, int fifth);
+
+    abstract void readReturnedExtra();
+}
+
+class OtherActivity extends DispatchActivity implements OtherDefaultRead {
     @Override
     protected void onCreate(Bundle state) {
         Helpers.consumeStatic();
+    }
+
+    @Override
+    void readLaunchExtra(int first, int second, int third, int fourth, int fifth) {
+        Log.i("dispatch", getIntent().getStringExtra("other_dispatch"));
+    }
+
+    @Override
+    void readReturnedExtra() {
+        Log.i("dispatch", getIntent().getStringExtra("other_returned_dispatch"));
+    }
+}
+
+class FrameworkOverrideActivity extends OtherActivity {
+    @Override
+    public Intent getIntent() {
+        Log.i("framework", super.getIntent().getStringExtra("super_dispatch"));
+        return new Intent();
+    }
+}
+
+interface DefaultRead {
+    void readDefaultExtra(int first, int second, int third, int fourth, int fifth);
+}
+
+interface FlowDefaultRead extends DefaultRead {
+    @Override
+    default void readDefaultExtra(int first, int second, int third, int fourth, int fifth) {
+        Log.i("dispatch", ((Activity) this).getIntent().getStringExtra("flow_default_dispatch"));
+    }
+}
+
+interface OtherDefaultRead extends DefaultRead {
+    @Override
+    default void readDefaultExtra(int first, int second, int third, int fourth, int fifth) {
+        Log.i("dispatch", ((Activity) this).getIntent().getStringExtra("other_default_dispatch"));
     }
 }
 

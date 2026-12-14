@@ -86,6 +86,14 @@ python3 -m intent_hunter app.apk --out runs/app \
 
 Repeat `--activity` or provide comma-separated activity names. Selection happens after input discovery and before Stage 6 value flow.
 
+To expand a saved run to all eligible activities and aliases, use the same output directory:
+
+```sh
+intent-hunter --out runs/app --activity all
+```
+
+When the selection expands, resume reuses valid Stages 1–5 and rebuilds value flow, local review, and the report. Omitting `--activity` on resume keeps the saved selection.
+
 Resuming a run created with the previous filter rebuilds activity roots and the affected downstream artifacts.
 
 If the server is unavailable during a scripted run, analysis and report generation continue. Review status stays pending.

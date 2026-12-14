@@ -1115,7 +1115,7 @@ class ValueFlow {
     private static final String SET_INTENT = "setIntent(" + INTENT + ")V";
     private static final String SET_INTENT_WITH_CALLER = "setIntent(" + INTENT + "Landroid/app/ComponentCaller;)V";
 
-    enum Kind { READ, INPUT_SLOT, ACTIVITY, LAUNCH, REDELIVERY, STRING }
+    enum Kind { READ, INPUT_SLOT, ACTIVITY, EXACT_ACTIVITY, LAUNCH, REDELIVERY, STRING }
 
     record Atom(Kind kind, String readId, int word) {
         static Atom read(String id) { return new Atom(Kind.READ, id, -1); }
@@ -1123,6 +1123,7 @@ class ValueFlow {
     }
 
     static final Atom ACTIVITY_INSTANCE = new Atom(Kind.ACTIVITY, null, -1);
+    private static final Atom EXACT_ACTIVITY = new Atom(Kind.EXACT_ACTIVITY, null, -1);
     private static final Atom LAUNCH_INTENT = new Atom(Kind.LAUNCH, null, -1);
     private static final Atom REDELIVERED_INTENT = new Atom(Kind.REDELIVERY, null, -1);
     private static final Atom EXACT_STRING = new Atom(Kind.STRING, null, -1);
@@ -1137,7 +1138,7 @@ class ValueFlow {
         }
     }
 
-    record Root(String component, List<String> entry_method_ids, List<String> reachable_method_ids,
+    record Root(String component, String implementation, List<String> entry_method_ids, List<String> reachable_method_ids,
                 List<String> edge_ids, List<DexStage.Callback> callbacks) {}
     record Graph(int schema_version, String apk_sha256, String traversal_status,
                  List<DexStage.GraphMethod> methods, List<DexStage.Edge> edges, List<Root> roots) {}
@@ -1145,7 +1146,7 @@ class ValueFlow {
                   int parameterStart, int argumentWords, Map<Integer, Field> fields) {}
     record Use(DexCode.Op op, String role, String operation, String edge, String target, Integer word,
                List<String> reasons, Set<Atom> values) {}
-    record Analysis(Set<Atom> returned, Set<Atom> storedIntent, List<Use> uses) {}
+    record Analysis(Set<Atom> returned, Set<Atom> storedIntent, List<Use> uses, Set<Atom> usedInputSlots) {}
     record Context(String method, List<Set<Atom>> arguments, Set<Atom> storedIntent) {}
     record CallParent(Context caller, String edge_id) {}
     record RouteCall(String edge_id, String target) {}
@@ -1174,6 +1175,7 @@ class ValueFlow {
     private final Map<String, Map<Integer, InputDiscovery.Read>> sources = new HashMap<>();
     private final Map<String, Method> methods = new LinkedHashMap<>();
     private final Map<String, String> parents = new HashMap<>();
+    private final Map<String, List<String>> implementedInterfaces = new HashMap<>();
     private final Set<Field> declaredFields = new HashSet<>();
     private final Map<String, List<String>> callers = new HashMap<>();
     private final Set<String> intentReaders = new HashSet<>();
@@ -1298,6 +1300,9 @@ class ValueFlow {
                 return;
             }
             parents.put(type, klass.getSuperType());
+            if (!klass.getInterfacesTypes().isEmpty()) {
+                implementedInterfaces.put(type, List.copyOf(klass.getInterfacesTypes()));
+            }
             klass.visitFieldsAndMethods(field -> declaredFields.add(Field.read(field)), method -> {
                 var ref = method.getMethodRef();
                 String id = type + "->" + DexStage.signature(ref);
@@ -1413,7 +1418,7 @@ class ValueFlow {
 
     private String activityIntentOperation(DexStage.Edge edge) {
         String reference = edge.site().target_method();
-        if (reference == null || !edge.targets().isEmpty()) return null;
+        if (reference == null) return null;
         int separator = reference.indexOf("->");
         if (separator < 0) return null;
         String signature = reference.substring(separator + 2);
@@ -1431,13 +1436,88 @@ class ValueFlow {
         return values.contains(LAUNCH_INTENT) || values.contains(REDELIVERED_INTENT);
     }
 
+    private Set<String> interfaceAncestors(Iterable<String> types) {
+        var pending = new ArrayDeque<String>();
+        types.forEach(pending::add);
+        var interfaces = new HashSet<String>();
+        while (!pending.isEmpty()) {
+            String owner = pending.removeFirst();
+            if (interfaces.add(owner)) pending.addAll(implementedInterfaces.getOrDefault(owner, List.of()));
+        }
+        return interfaces;
+    }
+
+    private class ActivityDispatch {
+        final List<String> classes = new ArrayList<>();
+        final Set<String> interfaces;
+        final boolean reachesFramework;
+        final Map<String, List<String>> targetsByEdge = new HashMap<>();
+
+        ActivityDispatch(String implementation) {
+            String type = implementation == null ? null : "L" + implementation.replace('.', '/') + ";";
+            var directInterfaces = new ArrayList<String>();
+            var seen = new HashSet<String>();
+            for (; type != null && parents.containsKey(type) && seen.add(type); type = parents.get(type)) {
+                classes.add(type);
+                directInterfaces.addAll(implementedInterfaces.getOrDefault(type, List.of()));
+            }
+            interfaces = interfaceAncestors(directInterfaces);
+            reachesFramework = type != null && InputDiscovery.FRAMEWORK_ACTIVITIES.contains(type);
+        }
+
+        List<String> targets(DexStage.Edge edge) {
+            if (edge.targets().isEmpty() || edge.site().target_method() == null) return edge.targets();
+            return targetsByEdge.computeIfAbsent(edge.id(), ignored -> resolve(edge));
+        }
+
+        boolean canReturnActivity(String signature) {
+            String type = signature.substring(signature.indexOf(')') + 1);
+            return type.equals("Ljava/lang/Object;") || classes.contains(type) || interfaces.contains(type)
+                    || InputDiscovery.FRAMEWORK_ACTIVITIES.contains(type);
+        }
+
+        boolean supportsDeclaredOwner(DexStage.Edge edge) {
+            String reference = edge.site().target_method();
+            if (!reachesFramework || reference == null) return true;
+            String owner = reference.substring(0, reference.indexOf("->"));
+            return !parents.containsKey(owner) || classes.contains(owner) || interfaces.contains(owner);
+        }
+
+        private List<String> resolve(DexStage.Edge edge) {
+            if (!supportsDeclaredOwner(edge)) return List.of();
+            String reference = edge.site().target_method();
+            String signature = reference.substring(reference.indexOf("->"));
+            for (String owner : classes) {
+                String target = owner + signature;
+                if (indexes.containsKey(target) && edge.targets().contains(target)) return List.of(target);
+            }
+            if (!reachesFramework) return edge.targets();
+            var defaults = new ArrayList<String>();
+            var shadowed = new HashSet<String>();
+            for (String target : edge.targets()) {
+                String owner = target.substring(0, target.indexOf("->"));
+                if (interfaces.contains(owner)) {
+                    defaults.add(target);
+                    shadowed.addAll(interfaceAncestors(implementedInterfaces.getOrDefault(owner, List.of())));
+                }
+            }
+            defaults.removeIf(target -> shadowed.contains(target.substring(0, target.indexOf("->"))));
+            return List.copyOf(defaults);
+        }
+    }
+
     private class Focus {
+        final ActivityDispatch activityDispatch;
         final Map<Field, Set<Atom>> fields = new HashMap<>();
         final Set<String> readsTrackedField = new HashSet<>();
         final Map<Context, Analysis> results = new LinkedHashMap<>();
         final Map<Context, CallParent> parents = new LinkedHashMap<>();
         final Map<Context, Set<Context>> dependents = new HashMap<>();
         final Set<Context> pending = new LinkedHashSet<>();
+
+        Focus(ActivityDispatch activityDispatch) {
+            this.activityDispatch = activityDispatch;
+        }
 
         void run(Context entry) {
             parents.put(entry, null);
@@ -1466,11 +1546,21 @@ class ValueFlow {
             if (method == null || method.argumentWords() != op.regs().length) return null;
             var arguments = new ArrayList<Set<Atom>>();
             boolean relevant = readsTrackedField.contains(target);
-            for (int register : op.regs()) {
-                var argument = values(state, register);
-                relevant |= argument.stream().anyMatch(atom -> atom.kind() != Kind.ACTIVITY && atom.kind() != Kind.STRING)
+            for (int word = 0; word < op.regs().length; word++) {
+                var argument = values(state, op.regs()[word]);
+                if (word == 0 && argument.contains(ACTIVITY_INSTANCE) && isVirtualDispatch(op)
+                        && !activityDispatch.targets(edge).contains(target)) {
+                    // An alternate receiver may take this call, but it does not own the current Intent.
+                    var alternate = new HashSet<>(argument);
+                    alternate.remove(ACTIVITY_INSTANCE);
+                    alternate.remove(EXACT_ACTIVITY);
+                    argument = alternate;
+                }
+                relevant |= argument.stream().anyMatch(atom -> atom.kind() != Kind.ACTIVITY
+                            && atom.kind() != Kind.EXACT_ACTIVITY && atom.kind() != Kind.STRING)
                         || (argument.contains(ACTIVITY_INSTANCE)
-                            && (intentReaders.contains(target) || intentWriters.contains(target)));
+                            && (intentReaders.contains(target) || intentWriters.contains(target)
+                                || activityDispatch.canReturnActivity(method.index().signature())));
                 arguments.add(withoutInputSlots(argument));
             }
             if (!relevant) return null;
@@ -1496,6 +1586,7 @@ class ValueFlow {
         void storeField(Field field, Set<Atom> value) {
             var stored = new HashSet<>(withoutInputSlots(value));
             stored.remove(EXACT_STRING);
+            stored.remove(EXACT_ACTIVITY);
             if (stored.isEmpty()) return;
             var previous = fields.getOrDefault(field, Set.of());
             if (previous.containsAll(stored)) return;
@@ -1519,9 +1610,14 @@ class ValueFlow {
     }
 
     private static Set<Atom> withoutInputSlots(Set<Atom> atoms) {
-        var value = new HashSet<>(atoms);
-        value.removeIf(atom -> atom.kind() == Kind.INPUT_SLOT);
-        return Set.copyOf(value);
+        for (var atom : atoms) {
+            if (atom.kind() == Kind.INPUT_SLOT) {
+                var value = new HashSet<>(atoms);
+                value.removeIf(valueAtom -> valueAtom.kind() == Kind.INPUT_SLOT);
+                return Set.copyOf(value);
+            }
+        }
+        return Set.copyOf(atoms);
     }
 
     private static boolean supportedField(DexCode.Op op, Map<Integer, Set<Atom>> state) {
@@ -1575,7 +1671,14 @@ class ValueFlow {
                 }
             }
         }
-        return new Analysis(Set.copyOf(returned), Set.copyOf(storedIntent), uses);
+        var usedInputSlots = new HashSet<Atom>();
+        for (var use : uses) {
+            if (use.operation().equals("assignment")) continue;
+            for (var atom : use.values()) {
+                if (atom.kind() == Kind.INPUT_SLOT) usedInputSlots.add(atom);
+            }
+        }
+        return new Analysis(Set.copyOf(returned), Set.copyOf(storedIntent), uses, Set.copyOf(usedInputSlots));
     }
 
     private static void merge(int offset, Map<Integer, Set<Atom>> incoming,
@@ -1588,26 +1691,37 @@ class ValueFlow {
         }
         boolean changed = false;
         for (var entry : current.entrySet()) {
-            if (entry.getValue().contains(EXACT_STRING) && !values(incoming, entry.getKey()).contains(EXACT_STRING)) {
-                var joined = new HashSet<>(entry.getValue());
-                joined.remove(EXACT_STRING);
+            var joined = retainExactTypes(entry.getValue(), values(incoming, entry.getKey()));
+            if (joined != entry.getValue()) {
                 entry.setValue(joined);
                 changed = true;
             }
         }
         for (var entry : incoming.entrySet()) {
             var previous = current.get(entry.getKey());
-            var joined = new HashSet<>(entry.getValue());
-            if (previous == null || !previous.contains(EXACT_STRING)) joined.remove(EXACT_STRING);
-            if (!joined.isEmpty() && (previous == null || !previous.containsAll(joined))) {
-                if (previous != null) joined.addAll(previous);
-                current.put(entry.getKey(), joined);
-                changed = true;
+            var added = retainExactTypes(entry.getValue(), previous == null ? Set.of() : previous);
+            if (added.isEmpty() || (previous != null && previous.containsAll(added))) continue;
+            if (previous != null) {
+                var joined = new HashSet<>(previous);
+                joined.addAll(added);
+                added = joined;
             }
+            current.put(entry.getKey(), added);
+            changed = true;
         }
         if (changed) {
             pending.add(offset);
         }
+    }
+
+    private static Set<Atom> retainExactTypes(Set<Atom> values, Set<Atom> other) {
+        boolean dropString = values.contains(EXACT_STRING) && !other.contains(EXACT_STRING);
+        boolean dropActivity = values.contains(EXACT_ACTIVITY) && !other.contains(EXACT_ACTIVITY);
+        if (!dropString && !dropActivity) return values;
+        var common = new HashSet<>(values);
+        if (dropString) common.remove(EXACT_STRING);
+        if (dropActivity) common.remove(EXACT_ACTIVITY);
+        return common;
     }
 
     private Map<Integer, Set<Atom>> transfer(Method method, DexCode.Op op, Map<Integer, Set<Atom>> before,
@@ -1618,16 +1732,22 @@ class ValueFlow {
         int[] regs = op.regs();
         if (op.invoke()) {
             var edge = edge(method, op);
-            String operation = activityIntentOperation(edge);
-            boolean sameActivity = regs.length > 0 && values(before, regs[0]).contains(ACTIVITY_INSTANCE);
-            if (sameActivity && GET_INTENT.equals(operation)) {
-                assign(after, RESULT, values(before, CURRENT_INTENT));
-            } else if (sameActivity && (SET_INTENT.equals(operation) || SET_INTENT_WITH_CALLER.equals(operation))) {
+            var targets = candidateTargets(edge, op, before, focus);
+            var receiver = regs.length == 0 ? Set.<Atom>of() : values(before, regs[0]);
+            boolean frameworkTarget = receiver.contains(ACTIVITY_INSTANCE) && (isVirtualDispatch(op)
+                    ? focus.activityDispatch.supportsDeclaredOwner(edge) && focus.activityDispatch.targets(edge).isEmpty()
+                    : targets.isEmpty());
+            String operation = frameworkTarget ? activityIntentOperation(edge) : null;
+            boolean setsIntent = SET_INTENT.equals(operation) || SET_INTENT_WITH_CALLER.equals(operation);
+            if (GET_INTENT.equals(operation)) {
+                var result = new HashSet<>(values(before, CURRENT_INTENT));
+                if (!targets.isEmpty()) result.addAll(invokeResult(method, op, before, context, focus, targets));
+                assign(after, RESULT, result);
+            } else if (setsIntent && receiver.contains(EXACT_ACTIVITY)) {
                 assign(after, CURRENT_INTENT, values(before, regs[1]));
             } else {
-                var result = invokeResult(method, op, before, context, focus);
+                var result = invokeResult(method, op, before, context, focus, targets);
                 assign(after, RESULT, result);
-                var targets = candidateTargets(edge, op, before);
                 if (targets.stream().anyMatch(intentWriters::contains)) {
                     var stored = new HashSet<Atom>();
                     if (!edge.unresolved().isEmpty()) stored.addAll(values(before, CURRENT_INTENT));
@@ -1645,6 +1765,11 @@ class ValueFlow {
                     }
                     assign(after, CURRENT_INTENT, stored);
                 }
+                if (setsIntent) {
+                    var stored = new HashSet<>(values(after, CURRENT_INTENT));
+                    stored.addAll(values(before, regs[1]));
+                    assign(after, CURRENT_INTENT, stored);
+                }
             }
         } else if (op.opcode() == Opcode.MOVE_RESULT) {
             writeRegister(after, op, values(before, RESULT));
@@ -1659,6 +1784,7 @@ class ValueFlow {
         } else if (isDerived(op)) {
             var derived = operands(op, before, operandStart(op));
             derived.remove(EXACT_STRING);
+            derived.remove(EXACT_ACTIVITY);
             writeRegister(after, op, derived);
         } else if (op.opcode() == Opcode.UNKNOWN) {
             after.clear();
@@ -1742,7 +1868,7 @@ class ValueFlow {
     }
 
     private Set<Atom> invokeResult(Method method, DexCode.Op op, Map<Integer, Set<Atom>> before,
-                                   Context context, Focus focus) {
+                                   Context context, Focus focus, List<String> targets) {
         var result = new HashSet<Atom>();
         var read = qualifiedRead(method, op, before);
         if (read != null) {
@@ -1756,7 +1882,7 @@ class ValueFlow {
             result.addAll(operands(op, before, 0));
             result.remove(EXACT_STRING);
         }
-        for (String target : candidateTargets(edge, op, before)) {
+        for (String target : targets) {
             var callee = focus.invoke(context, edge, target, op, before);
             var summary = focus.results.get(callee);
             if (summary != null) {
@@ -1766,16 +1892,25 @@ class ValueFlow {
         // The declared return type is final. Other reference types can have APK implementations.
         String reference = edge.site().target_method();
         result.remove(EXACT_STRING);
+        // A union of return values does not prove that every result is the activity instance.
+        result.remove(EXACT_ACTIVITY);
         if (reference != null && reference.endsWith(")Ljava/lang/String;")) result.add(EXACT_STRING);
         return result;
     }
 
-    private static List<String> candidateTargets(DexStage.Edge edge, DexCode.Op op, Map<Integer, Set<Atom>> state) {
-        if ((op.mnemonic().startsWith("invoke-virtual") || op.mnemonic().startsWith("invoke-interface"))
-                && op.regs().length > 0 && values(state, op.regs()[0]).contains(EXACT_STRING)) {
+    private static boolean isVirtualDispatch(DexCode.Op op) {
+        return op.mnemonic().startsWith("invoke-virtual") || op.mnemonic().startsWith("invoke-interface");
+    }
+
+    private static List<String> candidateTargets(DexStage.Edge edge, DexCode.Op op, Map<Integer, Set<Atom>> state,
+                                                  Focus focus) {
+        if (!isVirtualDispatch(op) || op.regs().length == 0) return edge.targets();
+        var receiver = values(state, op.regs()[0]);
+        if (receiver.contains(EXACT_STRING)) {
             // A platform String cannot dispatch to an APK's implementation of CharSequence or Object.
             return List.of();
         }
+        if (receiver.contains(EXACT_ACTIVITY)) return focus.activityDispatch.targets(edge);
         return edge.targets();
     }
 
@@ -1874,7 +2009,8 @@ class ValueFlow {
             add(uses, op, "consumer", "getter_receiver", edge.id(), read.getter(), 0,
                     List.of(), receiver);
         }
-        var result = invokeResult(method, op, state, context, focus);
+        var targets = candidateTargets(edge, op, state, focus);
+        var result = invokeResult(method, op, state, context, focus, targets);
         int next = method.control().index(op.offset()) + 1;
         if (next >= method.ops().size() || method.ops().get(next).opcode() != Opcode.MOVE_RESULT) {
             add(uses, op, "boundary", "call_result", edge.id(), edge.site().target_method(), null,
@@ -1890,7 +2026,6 @@ class ValueFlow {
                     null, List.of(), operands(op, state, 0));
         }
         var unresolved = new LinkedHashSet<>(edge.unresolved());
-        var targets = candidateTargets(edge, op, state);
         for (String target : targets) {
             var callee = methods.get(target);
             if (callee == null) {
@@ -1904,15 +2039,11 @@ class ValueFlow {
             var invoked = focus.invoke(context, edge, target, op, state);
             var summary = focus.results.get(invoked);
             if (summary != null) {
-                var used = new HashSet<Atom>();
-                for (var use : summary.uses()) {
-                    if (!use.operation().equals("assignment")) used.addAll(use.values());
-                }
                 for (int word = 0; word < op.regs().length; word++) {
                     var value = new HashSet<>(values(state, op.regs()[word]));
                     int argumentWord = word;
                     value.removeIf(atom -> atom.readId() == null
-                            || !used.contains(Atom.inputSlot(atom.readId(), argumentWord)));
+                            || !summary.usedInputSlots().contains(Atom.inputSlot(atom.readId(), argumentWord)));
                     add(uses, op, "forwarding", "call_argument", edge.id(), target, word, List.of(), value);
                 }
                 add(uses, op, "forwarding", "call_return", edge.id(), target, null, List.of(),
@@ -1954,9 +2085,12 @@ class ValueFlow {
         reads.reads().forEach(read -> traces.put(read.id(), new ArrayList<>()));
         var coverage = new ArrayList<Coverage>();
         var evidence = new LinkedHashMap<LocatedUse, Evidence>();
-        var progress = new DexStage.Progress("Building value-flow evidence by root", graph.roots().size());
+        int totalRoots = graph.roots().size();
+        var progress = new DexStage.Progress("Building value-flow evidence by root", totalRoots);
         int analyzedRoots = 0;
+        int rootNumber = 0;
         for (var root : graph.roots()) {
+            rootNumber++;
             var unresolved = root.edge_ids().stream().filter(id -> !edges.get(id).unresolved().isEmpty()).toList();
             var callbacks = root.callbacks().stream().filter(callback -> !callback.status().equals("resolved")).toList();
             coverage.add(new Coverage(root.component(), root.entry_method_ids(), root.reachable_method_ids().size(),
@@ -1968,7 +2102,9 @@ class ValueFlow {
             }
             var references = new HashMap<String, Set<String>>();
             var paths = new HashMap<String, Set<EntryPath>>();
-            analyzeEntries(root, evidence, references, paths);
+            String progressLabel = "Root " + rootNumber + "/" + totalRoots + " · " + root.component()
+                    + " · Analyzing callbacks";
+            analyzeEntries(root, evidence, references, paths, progressLabel);
             analyzedRoots++;
             for (var read : rootReads) {
                 var entryPaths = paths.get(read.id());
@@ -2116,12 +2252,28 @@ class ValueFlow {
     }
 
     private void analyzeEntries(Root root, Map<LocatedUse, Evidence> evidence,
-                                Map<String, Set<String>> references, Map<String, Set<EntryPath>> paths) {
-        var foreground = new Focus();
+                                Map<String, Set<String>> references, Map<String, Set<EntryPath>> paths,
+                                String progressLabel) {
+        var activityDispatch = new ActivityDispatch(root.implementation());
+        var foreground = new Focus(activityDispatch);
         Set<Atom> stored = Set.of(LAUNCH_INTENT);
         var entries = root.entry_method_ids().stream().filter(methods::containsKey).toList();
         var startup = List.of("<init>", "onCreate", "onStart", "onRestoreInstanceState", "onPostCreate",
                 "onResume", "onPostResume");
+        var followups = Map.of("onRestart", List.of("onStart", "onResume", "onPostResume"),
+                "onNewIntent", List.of("onResume", "onPostResume"));
+        var callbackCounts = new HashMap<String, Integer>();
+        for (String entry : entries) {
+            callbackCounts.merge(callbackName(entry), 1, Integer::sum);
+        }
+        int totalCallbacks = entries.size();
+        for (var followup : followups.entrySet()) {
+            int triggers = callbackCounts.getOrDefault(followup.getKey(), 0);
+            for (String callback : followup.getValue()) {
+                totalCallbacks += triggers * callbackCounts.getOrDefault(callback, 0);
+            }
+        }
+        var progress = new DexStage.Progress(progressLabel, totalCallbacks);
         for (String callback : startup) {
             Set<Atom> combined = new HashSet<>();
             boolean found = false;
@@ -2130,30 +2282,31 @@ class ValueFlow {
                 found = true;
                 combined.addAll(analyzeEntry(entry, callback.equals("<init>") ? Set.of() : stored,
                         foreground, evidence, references, paths));
+                progress.step();
             }
             if (found && !callback.equals("<init>")) stored = Set.copyOf(combined);
         }
         for (String entry : entries) {
             String name = callbackName(entry);
             if (startup.contains(name)) continue;
-            var branch = new Focus();
+            var branch = new Focus(activityDispatch);
             branch.fields.putAll(foreground.fields);
             branch.readsTrackedField.addAll(foreground.readsTrackedField);
             var updated = analyzeEntry(entry, stored, branch, evidence, references, paths);
-            if (name.equals("onNewIntent") || name.equals("onRestart")) {
-                for (String following : name.equals("onRestart") ? List.of("onStart", "onResume", "onPostResume")
-                        : List.of("onResume", "onPostResume")) {
-                    Set<Atom> combined = new HashSet<>();
-                    boolean found = false;
-                    for (String resume : entries) {
-                        if (!callbackName(resume).equals(following)) continue;
-                        found = true;
-                        combined.addAll(analyzeEntry(resume, updated, branch, evidence, references, paths));
-                    }
-                    if (found) updated = Set.copyOf(combined);
+            progress.step();
+            for (String following : followups.getOrDefault(name, List.of())) {
+                Set<Atom> combined = new HashSet<>();
+                boolean found = false;
+                for (String resume : entries) {
+                    if (!callbackName(resume).equals(following)) continue;
+                    found = true;
+                    combined.addAll(analyzeEntry(resume, updated, branch, evidence, references, paths));
+                    progress.step();
                 }
+                if (found) updated = Set.copyOf(combined);
             }
         }
+        progress.report();
     }
 
     private static String callbackName(String method) {
@@ -2168,7 +2321,7 @@ class ValueFlow {
         for (int word = 0; word < method.argumentWords(); word++) {
             args.add(Set.of());
         }
-        if ((method.index().access_flags() & STATIC) == 0) args.set(0, Set.of(ACTIVITY_INSTANCE));
+        if ((method.index().access_flags() & STATIC) == 0) args.set(0, Set.of(ACTIVITY_INSTANCE, EXACT_ACTIVITY));
         if (method.index().signature().startsWith("onNewIntent(" + INTENT) && args.size() > 1) {
             args.set(1, Set.of(REDELIVERED_INTENT));
         }
