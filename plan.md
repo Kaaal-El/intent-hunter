@@ -4,6 +4,11 @@
 
 Stages 1 through 8 and the guided one-command CLI are complete. Stage 8 fixture verification passed with the configured live model and with the model unavailable.
 
+- [x] **Add a one-command installer for static analysis.** Repeated an Apple Silicon macOS install into a directory containing spaces with cached Python packages. The installed launcher completed all eight stages on the Stage 6 APK and wrote the HTML report with zero model requests. Local test archives exercised the missing-tool download, checksum, and extraction paths and produced a second working launcher. Shell syntax and help checks passed.
+- [ ] **Verify the installer with live downloads on clean hosts.** The sandbox blocked access to PyPI and the upstream downloads. Native Linux and Intel macOS execution remain unverified.
+
+- [x] **Add a concise input-to-sink summary.** Each HTML trace ends with a short description drawn from the call and value-flow evidence. AI observations are collapsed by default. Replayed 35 saved traces with byte-identical evidence JSON and repeat HTML. Focused checks covered a WebView URL sink alongside a separate logging branch, an unresolved route, a missing sink, escaping, and review links. Four fixture checks passed with a model test double, including report regeneration from a revision 1 checkpoint without repeating review. The sandbox left ignored scratch directories.
+
 - [x] **Make local model selection optional.** Terminal-input checks covered no models, a replacement loopback URL, Enter to skip, `0` at the model menu, and `--no-model` without discovery. The APK fixture replay completed static review with zero model requests, preserved Stages 1–6, and resumed in both directions between static and model review.
 - [x] **Show AI behavior summaries in HTML.** The fixture replay verified accepted claims and unknowns, escaped model text, and working evidence links. Rendering checks covered duplicate observations and partial review. A pre-change checkpoint regenerated the HTML from saved review results without repeating Stage 7. Model responses used a test double.
 

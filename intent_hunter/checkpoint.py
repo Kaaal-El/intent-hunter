@@ -30,7 +30,7 @@ OPTIONS = ("apkanalyzer", "jadx_jar", "jvm_timeout", "callback", "activity", *RE
 STATUSES = {"pending", "running", "passed", "failed", "blocked", "interrupted"}
 ALL_ACTIVITIES = "all"
 VALUE_FLOW_REVISION = 2
-REPORT_REVISION = 1
+REPORT_REVISION = 2
 
 
 @contextmanager

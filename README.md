@@ -6,20 +6,22 @@ Analyze a single APK locally without running it. Follow Intent extras, Bundles, 
 
 ## Quick start
 
-From the repository root, with the [requirements](#requirements) installed:
+On macOS, double-click `install.command` in Finder. On macOS or Linux, run it from the repository root.
 
 ```sh
-pipx install .
-intent-hunter path/to/app.apk --out runs/app
+./install.command
+"$HOME/.local/share/intent-hunter/bin/intent-hunter" path/to/app.apk --out runs/app --no-model
 ```
 
-Open `runs/app/report.html`. Run `intent-hunter` on its own for guided setup.
+The installer sets up Intent Hunter, Python dependencies, a JDK, Android SDK Command-Line Tools, and JADX. Local AI setup is optional. The installer supports Intel and Apple Silicon Macs and glibc-based Linux on x86-64 and ARM64. It uses `curl` and installs under your home directory without administrator access. If it downloads Android tools, their use is subject to the [Android SDK terms](https://developer.android.com/studio#command-line-tools-only).
 
-### Requirements
+Open `runs/app/report.html`. Launch the installed command without arguments for guided setup. To use the shorter `intent-hunter` command in the examples below, add `$HOME/.local/share/intent-hunter/bin` to your `PATH`.
+
+### Manual requirements
 
 | Tool | Setup |
 | --- | --- |
-| Python 3.9+ | Install with `pipx`, or use `python -m pip install .` in an active virtual environment. |
+| Python 3.9+ | Install the CLI with `pipx install .` or run `python -m pip install .` in an active virtual environment. |
 | JDK 17+ | Put `java` on `PATH` or set `JAVA_HOME`. |
 | Android SDK Command-Line Tools | Put `apkanalyzer` on `PATH` or set `ANDROID_HOME` or `ANDROID_SDK_ROOT`. |
 | JADX distribution | Set `JADX_JAR` to the `jadx-*-all.jar` file or pass `--jadx-jar`. |
@@ -39,7 +41,7 @@ Open `runs/app/report.html`. Run `intent-hunter` on its own for guided setup.
 <details>
 <summary><strong>Use a local model</strong></summary>
 
-Choose a model in the terminal or pass `--model MODEL_ID` in a script. Model review adds evidence-linked behavior summaries beside input traces in `report.html`. The OpenAI-compatible loopback server defaults to `http://127.0.0.1:1234` and can be changed with `--model-server`.
+Choose a model in the terminal or pass `--model MODEL_ID` in a script. Model review adds evidence-linked behavior observations to `report.html`. The OpenAI-compatible loopback server defaults to `http://127.0.0.1:1234` and can be changed with `--model-server`.
 
 If discovery finds no models, enter another local server URL or press Enter for static review. You can also choose `0` from the model list to skip AI review.
 

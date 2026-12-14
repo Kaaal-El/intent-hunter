@@ -592,9 +592,72 @@ pre { margin:0; font: .875rem/1.55 ui-monospace,SFMono-Regular,Consolas,monospac
 .destination.uncertain { color:var(--purple); border-inline-end:.2em solid var(--amber); }
 .ai-summary { margin-top:1rem; overflow-wrap:anywhere; }
 .ai-summary ul { margin:.35rem 0 0; }
+.flow-summary { margin:1rem 0 0; overflow-wrap:anywhere; }
 </style>
 </head>
 <body><main>"""
+
+
+def flow_summary(read, root, evidence, annotations):
+    reader = read["method_id"]
+    getter = java_call(read["getter"], key=read["key"])
+    routes = [path for path in root["entry_paths"]
+              if (path["calls"][-1]["target"] if path["calls"] else path["entry_method"]) == reader]
+    entries = list(dict.fromkeys(path["entry_method"] for path in routes))
+    source = f"{java_call(reader)} reads {getter}"
+    if entries and entries != [reader]:
+        callbacks = " or ".join(java_call(entry) for entry in entries[:2])
+        if len(entries) > 2:
+            callbacks += " or another entry callback"
+        source += f" on the path from {callbacks}"
+
+    returns = {evidence[identifier]["edge_id"] for identifier in root["evidence_ids"]
+               if evidence[identifier]["operation"] == "modeled_return"}
+    candidates = []
+    for use in root["consumer_paths"]:
+        calls = use["calls_from_reader"]
+        linked = calls is not None and all(
+            any(evidence[identifier]["operation"] == "call_argument" for identifier in call["evidence_ids"])
+            for call in calls
+        )
+        for identifier in use["evidence_ids"]:
+            row = evidence[identifier]
+            target = row["target"]
+            operation = row["operation"]
+            if operation in {"getter_receiver", "modeled_call", "unresolved_call"} and target:
+                priority = 0 if target in DESTINATIONS else 1
+                if priority and (row["edge_id"] in returns or operation == "getter_receiver"):
+                    priority = 3
+            elif operation_text(row):
+                priority = 2
+            else:
+                continue
+            candidates.append(((not linked, priority, -len(calls or ())), row, calls))
+
+    if not candidates:
+        return f"{source}. No downstream sink was identified."
+
+    (unlinked, priority, _), row, calls = min(candidates, key=lambda candidate: candidate[0])
+    target = row["target"]
+    method = java_call(row["method_id"])
+    if priority in {0, 1, 3}:
+        key = annotations.get(row["edge_id"], {}).get("query_parameter")
+        destination = java_call(target, key=key)
+        operand = tracked_operand(row)
+        use = f"reaches {destination}"
+        if operand in DESTINATIONS.get(target, ()):
+            use += f" as the {operand}"
+    else:
+        use = f"is used in a local operation ({operation_text(row).lower()})"
+
+    if unlinked:
+        return f"{source}. In {method}, the value {use}. The route from the reader is unresolved."
+    if calls:
+        helpers = [java_call(call["target"]) for call in calls]
+        if len(helpers) > 2:
+            helpers = [helpers[0], "intermediate calls", helpers[-1]]
+        use = f"passes through {', then '.join(helpers)} and {use}"
+    return f"{source}. The tracked value {use}."
 
 
 def render_ai_summary(windows):
@@ -608,7 +671,7 @@ def render_ai_summary(windows):
         for unknown in result["unknowns"]:
             observations.setdefault(("Unknown", unknown), result["artifact"])
     if observations:
-        yield '<details class="ai-summary" open><summary>AI behavior summary</summary><ul>'
+        yield '<details class="ai-summary"><summary>AI behavior observations</summary><ul>'
         for (category, statement), artifact in observations.items():
             citation = link("Review evidence", artifact)
             yield f"<li><strong>{escape(category)}</strong> · {escape(statement)} ({citation})</li>"
@@ -626,6 +689,8 @@ def render_input(read, root, evidence, annotations):
         rendered.append(f'<span class="{tone}">{escaped}</span>' if tone else escaped)
     yield "<pre><code>" + "\n".join(rendered) + "</code></pre>"
     yield from render_ai_summary(root["review"])
+    summary = escape(flow_summary(read, root, evidence, annotations))
+    yield f'<p class="flow-summary"><strong>Flow summary</strong> · {summary}</p>'
     yield "</article>"
 
 
