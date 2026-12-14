@@ -4,6 +4,10 @@
 
 Stages 1 through 8 and the guided one-command CLI are complete. Stage 8 fixture verification passed with the configured live model and with the model unavailable.
 
+- [x] **Separate prerequisites from the pipx install.** `install.command` prepares the toolchain and writes the shell environment. The README runs `pipx install .` as the application install. Two installer runs in a fresh directory with spaces left no Intent Hunter package or launcher. After sourcing the shell environment, the isolated pipx install completed all eight fixture stages with zero model requests. Local test archives and a pipx installation test double verified the missing-tool branches. Live downloads remain open below.
+
+- [x] **Put the requirements and pipx installation first in the README.** Documented Homebrew and manual dependency setup, `pipx install .`, and the first static scan. Kept the one-command installer as an optional path. An isolated pipx install used cached packages and existing macOS tools. Its launcher completed all eight APK fixture stages and generated HTML with zero model requests.
+
 - [x] **Add a one-command installer for static analysis.** Repeated an Apple Silicon macOS install into a directory containing spaces with cached Python packages. The installed launcher completed all eight stages on the Stage 6 APK and wrote the HTML report with zero model requests. Local test archives exercised the missing-tool download, checksum, and extraction paths and produced a second working launcher. Shell syntax and help checks passed.
 - [ ] **Verify the installer with live downloads on clean hosts.** The sandbox blocked access to PyPI and the upstream downloads. Native Linux and Intel macOS execution remain unverified.
 

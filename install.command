@@ -4,7 +4,7 @@ set -euo pipefail
 if [[ ${1:-} == --help ]]; then
     printf '%s\n' \
         'Usage: ./install.command' \
-        'Install Intent Hunter for static APK analysis on macOS or Linux.' \
+        'Install the prerequisites for Intent Hunter on macOS or Linux.' \
         'Set INTENT_HUNTER_INSTALL_DIR to change the default ~/.local/share/intent-hunter.'
     exit 0
 fi
@@ -56,7 +56,6 @@ case "$(uname -s):$(uname -m)" in
     *) die 'Use macOS or glibc-based Linux on x86-64 or ARM64.' ;;
 esac
 
-project=$(cd -- "$(dirname -- "$0")" && pwd -P)
 install_dir=${INTENT_HUNTER_INSTALL_DIR:-"$HOME/.local/share/intent-hunter"}
 mkdir -p -- "$install_dir"
 install_dir=$(cd -- "$install_dir" && pwd -P)
@@ -74,12 +73,21 @@ if [[ -z "$uv" ]]; then
     uv="$install_dir/uv/uv"
 fi
 
-printf '%s\n' 'Installing Intent Hunter and its Python dependencies.'
-python="$install_dir/venv/bin/python"
+bootstrap="$install_dir/bootstrap"
+python="$bootstrap/bin/python"
 if [[ ! -x "$python" ]]; then
-    "$uv" venv --python '>=3.9' "$install_dir/venv"
+    "$uv" venv --python '>=3.9' "$bootstrap"
 fi
-"$uv" pip install --python "$python" --reinstall-package intent-hunter "$project"
+
+pipx_path="$bootstrap/bin/pipx"
+if [[ ! -x "$pipx_path" ]]; then
+    pipx_path=$(command -v pipx || true)
+fi
+if [[ -z "$pipx_path" ]]; then
+    printf '%s\n' 'Installing pipx.'
+    "$uv" pip install --python "$python" pipx
+    pipx_path="$bootstrap/bin/pipx"
+fi
 
 jdk="$install_dir/jdk"
 if ! is_jdk "$jdk"; then
@@ -116,7 +124,26 @@ sdk_build=15859902
 sdk_tools="$install_dir/android/cmdline-tools/$sdk_build"
 apkanalyzer="$sdk_tools/bin/apkanalyzer"
 if [[ ! -x "$apkanalyzer" ]]; then
-    apkanalyzer=$("$python" -I -c 'from intent_hunter.components import find_apkanalyzer; print(find_apkanalyzer().resolve())' 2>/dev/null || true)
+    apkanalyzer=$("$python" -I - <<'PY'
+import os
+from pathlib import Path
+import shutil
+
+executable = shutil.which("apkanalyzer")
+if executable:
+    print(Path(executable).resolve())
+else:
+    roots = [Path(os.environ[key]) for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT") if os.environ.get(key)]
+    roots.extend((Path.home() / "Library/Android/sdk", Path.home() / "Android/Sdk"))
+    for root in roots:
+        tools = root / "cmdline-tools"
+        candidates = [tools / "latest/bin/apkanalyzer", *sorted(tools.glob("*/bin/apkanalyzer"), reverse=True)]
+        match = next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
+        if match:
+            print(match.resolve())
+            break
+PY
+)
 fi
 if [[ -z "$apkanalyzer" ]]; then
     printf '%s\n' 'Installing Android SDK Command-Line Tools.'
@@ -134,7 +161,24 @@ jadx_version=1.5.7
 jadx_dir="$install_dir/jadx-$jadx_version"
 jadx_jar="$jadx_dir/lib/jadx-$jadx_version-all.jar"
 if [[ ! -f "$jadx_jar" ]]; then
-    jadx_jar=$("$python" -I -c 'from pathlib import Path; from intent_hunter.dex import runtime; print(Path(runtime(None)[2]).resolve())' 2>/dev/null || true)
+    jadx_jar=$("$python" -I - <<'PY'
+import os
+from pathlib import Path
+import shutil
+
+configured = os.environ.get("JADX_JAR")
+executable = shutil.which("jadx")
+if configured and Path(configured).is_file():
+    print(Path(configured).resolve())
+elif executable:
+    base = Path(executable).resolve().parent.parent
+    for directory in (base / "lib", base / "libexec/lib"):
+        jars = sorted(directory.glob("jadx-*-all.jar"))
+        if jars:
+            print(jars[-1].resolve())
+            break
+PY
+)
 fi
 if [[ -z "$jadx_jar" ]]; then
     printf '%s\n' 'Installing JADX.'
@@ -147,23 +191,25 @@ if [[ -z "$jadx_jar" ]]; then
     jadx_jar="$jadx_dir/lib/jadx-$jadx_version-all.jar"
 fi
 
-launcher="$install_dir/bin/intent-hunter"
-mkdir -p -- "$(dirname -- "$launcher")"
-{
-    printf '#!/bin/bash\n'
-    printf 'export JAVA_HOME=%q\n' "$jdk"
-    printf 'export JADX_JAR=%q\n' "$jadx_jar"
-    printf 'export PATH=%q:"$JAVA_HOME/bin:$PATH"\n' "$(dirname -- "$apkanalyzer")"
-    printf 'exec %q -I -m intent_hunter "$@"\n' "$python"
-} > "$work/intent-hunter"
-chmod +x "$work/intent-hunter"
-
 printf '%s\n' 'Checking the installed tools.'
+"$pipx_path" --version
 "$apkanalyzer" --help >/dev/null 2>"$work/apkanalyzer.log" || {
     cat "$work/apkanalyzer.log" >&2
     die "apkanalyzer could not start. $apkanalyzer"
 }
-JADX_JAR="$jadx_jar" "$python" -I -c 'from intent_hunter.dex import runtime, versions; versions(runtime(None))'
-"$work/intent-hunter" --version
-mv -f -- "$work/intent-hunter" "$launcher"
-printf '\nInstalled %s\nRun %q app.apk --out runs/app --no-model\n' "$launcher" "$launcher"
+"$jdk/bin/java" -cp "$jadx_jar" jadx.cli.JadxCLI --version
+
+"$python" -I - "$jdk" "$jadx_jar" "$apkanalyzer" "$pipx_path" > "$work/toolchain.sh" <<'PY'
+from pathlib import Path
+from shlex import quote
+import sys
+
+jdk, jadx, apkanalyzer, pipx = map(Path, sys.argv[1:])
+print(f"export JAVA_HOME={quote(str(jdk))}")
+print(f"export JADX_JAR={quote(str(jadx))}")
+paths = ":".join(str(path) for path in (pipx.parent, apkanalyzer.parent, jdk / "bin"))
+print(f'export PATH={quote(paths)}:"$PATH"')
+print('export PATH="$(pipx environment --value PIPX_BIN_DIR):$PATH"')
+PY
+mv -f -- "$work/toolchain.sh" "$install_dir/toolchain.sh"
+printf '\nRequirements ready. Run these commands from the repository root.\n. %q\npipx install .\n' "$install_dir/toolchain.sh"
