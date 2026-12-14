@@ -19,7 +19,6 @@ from .graph import read_artifact
 
 
 SERVER = "http://127.0.0.1:1234"
-MODEL = "qwen/qwen3.5-9b"
 INPUT_BYTES = 7000
 OUTPUT_TOKENS = 1536
 RESPONSE_BYTES = 256 * 1024
@@ -478,8 +477,8 @@ class LocalModel:
                 or url.username is not None or url.password is not None
                 or port == 0 or url.path not in ("", "/") or url.query or url.fragment):
             raise ReviewError("Use an HTTP loopback server URL without a path")
-        if not model.strip():
-            raise ReviewError("Model name is required")
+        if model is not None and not model.strip():
+            raise ReviewError("Model name must not be blank")
         if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
             raise ReviewError("Model timeout must be finite and nonnegative")
         if context_tokens < 1024 or not 0 <= min_free_percent <= 100:
@@ -506,7 +505,6 @@ class LocalModel:
         return {
             "model": self.model, "messages": messages(question, packet),
             "temperature": 0, "max_tokens": self.output_tokens,
-            "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": f"intent_{question}", "strict": True,
                 "schema": schema(question, referenced_ids(packet)),
@@ -549,7 +547,6 @@ class LocalModel:
             "model": self.model, "messages": [{"role": "system", "content": prompt}, {
                 "role": "user", "content": encode({"evidence": shared, "windows": items}),
             }], "temperature": 0, "max_tokens": self.output_tokens,
-            "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": "intent_behavior_batch", "strict": True, "schema": {
                     "type": "object", "additionalProperties": False, "required": ["results"],
@@ -849,6 +846,10 @@ def run(folder, out, client, questions=tuple(QUESTIONS), budget=INPUT_BYTES, exp
                             signature = fingerprint(["over-budget", question, packet])
                             destination = window_destination(job, packet, question, signature, "model")
                             finish_window(review_dir, destination, diagnostic="Evidence exceeds the prompt budget")
+                        elif client.model is None:
+                            signature = fingerprint(["no-model", question, packet])
+                            destination = window_destination(job, packet, question, signature, "model")
+                            finish_window(review_dir, destination, diagnostic="Select a local model with --model")
                         else:
                             batches.add(packet, job, context_signature)
             model_windows = sum("behavior" in questions and "behavior" not in job["results"] for job in jobs)

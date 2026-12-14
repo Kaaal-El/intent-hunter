@@ -150,7 +150,7 @@ class Renderer:
                 target += f" ({size / 1_000_000:,.{precision}f} MB)"
             else:
                 target += f" ({size:,} bytes)"
-        self.write(f"  Target  {target}\n  Output  {out}\n  Model   {model}")
+        self.write(f"  Target  {target}\n  Output  {out}\n  Model   {model or 'Not selected'}")
         if verified:
             self.console.print(self.line("passed", "APK integrity verified"))
         if resuming and restored:

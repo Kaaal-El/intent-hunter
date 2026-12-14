@@ -4,6 +4,14 @@
 
 Stages 1 through 8 and the guided one-command CLI are complete. Stage 8 fixture verification passed with the configured live model and with the model unavailable.
 
+- [x] **List a local LLM in the README requirements.** Verified the optional model review entry against the loopback server validation and chat completions endpoint. The documented static-only workflow remains available.
+
+- [x] **Improve the GitHub README layout.** Put the quick start first, used tables for requirements and reports, and grouped optional workflows in expandable sections. Verified the rendered Markdown tables and sections locally, resolved the heading links, checked shell syntax, and parsed the CLI examples against the current command.
+
+- [x] **Remove the bundled model selection.** Removed the model identifier from source, docs, build copies, and saved artifacts. Fixture checks passed for guided choices, standalone review, reports without server requests when no model is selected, explicit requests through a model test double, and resume with unchanged static artifacts. Reinstalled the local command from a verified wheel and confirmed that its source and CLI help match the checkout.
+
+- [x] **Condense the README.** Documented scope, setup, first run, activity selection, resume, reports, and model-assisted and static-only workflows. Verified pipeline options against installed CLI help, checked the examples against the checkout's argument parser, and checked the README anchor and whitespace. No APK analysis was rerun for this documentation change.
+
 - [x] **Fix activity receiver dispatch in value flow.** The SDK fixture reproduced both sibling false positives with the previous analyzer. The fix retained the correct override for both activities and the alias, including through a static helper. Other read-to-root links and both unknown-receiver handler targets were preserved. The original Stage 6 fixture and saved `app-debug.apk` outputs matched byte for byte. A stale checkpoint reused Stages 1–5 and rebuilt Stage 6. A repeat resume reused Stages 1–6. A focused check used the supplied APK's DEX hierarchy and saved dispatch edge at `classes11.dex@38`. The known receiver narrowed 251 candidates to `VerifypinActivity.getFragment()`, and the unknown receiver retained all 251.
 - [x] **Refresh the supplied `VerifypinActivity` report.** The full APK replay reused Stages 1–5 and passed Stages 6–8. The published `test/report.html` links zero reads across the selected root, and its review index has zero windows. Both false OTP paths are absent.
 - [x] **Verify receiver dispatch across activity paths.** The SDK fixture checked nine read keys across four activity and alias roots. Stage 6 and the HTML report evidence agreed for class overrides, inherited interface defaults, virtual and interface range calls, superclass calls, a receiver passed through a helper return, a sibling override of a framework method, and an incompatible cast. Ambiguous non-activity receivers retained both consumer targets. The prior receiver fix failed the expanded fixture. Revision 1 checkpoints resumed at Stage 6, and a repeat resume reused it. The separate saved `app-debug.apk` output matched byte for byte. A focused check of the supplied APK still narrowed 251 candidates at `classes11.dex@38` to its single activity override. The expanded fixture's report passed with model review pending. The supplied large APK's full report was last rebuilt with revision 1.
@@ -22,7 +30,7 @@ A local CLI runs one agent per task in dependency order. Each agent is individua
 
 - [x] Approve one APK per run and tracing from exported activities and aliases.
 - [x] Include Intent data URIs alongside extras and Bundles in the first release.
-- [x] Record the local model server and model name before implementing its adapter. Use `http://127.0.0.1:1234` and `qwen/qwen3.5-9b`.
+- [x] Use `http://127.0.0.1:1234` as the local model server and let users choose their model.
 - [x] Approve the implementation checklist and acceptance checks below.
 
 ## Implementation stages
@@ -124,7 +132,7 @@ Expanded the default activity entries to include construction, additional lifecy
 
 - [x] Optimized Stage 7 and verified memory safeguards. The old planner would submit 180 requests on the Stage 6 fixture. The test double used 10 requests with single-window behavior review and 7 with batching. The live batched run completed 98 windows in 9 requests and 88.6 seconds, including retries. A focused live check recovered the fixture's Boolean branch and `1L` addition with the expected citations. All 25 tests passed with the Android SDK and JADX, including partial-response retries, host memory pressure, model memory errors, context overload, and request and response size limits.
 
-The agreed server URL is `http://127.0.0.1:1234`. An earlier sandbox request to `/v1/models` returned HTTP 403 with `not_allowed_local`. The current Codex shell reached it with HTTP 200 and received four model IDs. A request to `/v1/chat/completions` using `qwen/qwen3.5-9b` returned `OK` with finish reason `stop`. The adapter also received and validated structured fixture responses from both review agents.
+The agreed server URL is `http://127.0.0.1:1234`. An earlier sandbox request to `/v1/models` returned HTTP 403 with `not_allowed_local`. A later check received four model IDs and generated a response through `/v1/chat/completions`. The adapter also received and validated structured fixture responses from both review agents.
 
 - [x] Connect the agreed model through a local adapter with timeouts and response schema validation. Use a test double until the model is available. Supply focused evidence and optional JADX snippets.
 - [x] **Usage review agent.** Classify recognized reads, forwarding, and consumers from static evidence. Preserve uncertainty around opaque operations and cite evidence IDs.
@@ -138,7 +146,7 @@ Approved review design.
 - Build each review item from one exported root, one input read, and one evidence-supported call chain. Keep aliases and alternative dispatch targets distinct. Use call-site IDs and control-flow evidence to establish ordering. Mark recursion, unresolved calls, and field joins where a precise chain cannot be established.
 - Use static classification for usage and routine transfers. Deduplicate equivalent behavior windows and batch them within the request budget. Run one inference request at a time, check host memory when supported, and pause on model memory errors. Split long chains at call boundaries with shared evidence IDs and include only relevant source snippets.
 - Validate each response as structured data. Require claims to cite evidence included in the request. Allow explicit unknowns. Treat APK strings and decompiled code as data. Save the two validated results and their statuses per item, and keep an index of completed and pending work so a retry can resume by item and query.
-- Extend fixture checks to cover distinct dispatch candidates, recursion, long-chain splitting, missing or foreign citations, and resume after a model failure. Use `qwen/qwen3.5-9b` for the real-model fixture check.
+- Extend fixture checks to cover distinct dispatch candidates, recursion, long-chain splitting, missing or foreign citations, and resume after a model failure. Use an available local model for the live fixture check.
 
 ### Proposed correction to Stages 5–7 · Exported activity Intent provenance
 
@@ -168,7 +176,7 @@ Stage 5 currently tracks receiver origin within each method, so a helper paramet
 
 - [x] **Intent usage summary.** The Markdown groups repeated reads per component and shows entry callbacks, readers, and up to three representative uses per input. It prioritizes recognized destinations and checks, identifies tracked call operands, and links the full JSON. Replayed the selected Stage 6 fixture with no review and with seven pending model queries. Verified evidence links, byte-identical repeat output, JSON parity with the previous assembler, duplicate and unresolved keys, an empty trace, and destination ranking. The fixture Markdown dropped from 136 lines to 26. Condensed the supplied HomeActivity reference into a 12-line summary.
 
-Status: report assembly and fixture acceptance are complete. The Stage 6 fixture passed report assembly with `qwen/qwen3.5-9b` and with the model unavailable. Both reports reproduced byte for byte from the saved artifacts. Earlier SDK-backed checks covered alias and call references, invalid citation rejection, static-only reports, focused-root coverage, and a multidex fixture with zero reads.
+Status: report assembly and fixture acceptance are complete. The Stage 6 fixture passed report assembly with a live local model and with the model unavailable. Both reports reproduced byte for byte from the saved artifacts. Earlier SDK-backed checks covered alias and call references, invalid citation rejection, static-only reports, focused-root coverage, and a multidex fixture with zero reads.
 
 Guided and interactive explicit-run model selection now runs inside the progress console, so the available model list renders before the selection prompt.
 

@@ -256,7 +256,10 @@ def run_pipeline(apk, out, args, record, original):
             artifact = run_review(out, args, expected_hash=record["apk"]["sha256"])
         except (review.ReviewError, OSError) as error:
             return fail(run_path, record, "local_review", "local_review_error", error)
-        record["tools"]["local_model"] = artifact["model"]
+        if artifact["model"] is None:
+            record["tools"].pop("local_model", None)
+        else:
+            record["tools"]["local_model"] = artifact["model"]
         if artifact["status"] == "pending":
             record["diagnostics"].append({"stage": "local_review", "code": "review_pending",
                                           "message": "See local-review/index.json for pending queries"})
@@ -283,7 +286,7 @@ def run_review(folder, args, questions=tuple(review.QUESTIONS), expected_hash=No
 
 def add_review_options(command):
     command.add_argument("--model-server", help="loopback model server URL")
-    command.add_argument("--model", help="local chat model ID")
+    command.add_argument("--model", help="local chat model ID to use for model-assisted review")
     command.add_argument("--model-timeout", type=float,
                          help="model socket timeout in seconds; omitted or 0 disables timeout")
     command.add_argument("--prompt-bytes", type=int, default=review.INPUT_BYTES,
@@ -434,10 +437,13 @@ def choose_model(server):
     while True:
         choice = prompt("Select model number")
         try:
-            selected = models[int(choice) - 1]
+            index = int(choice)
+            if not 1 <= index <= len(models):
+                raise ValueError
+            selected = models[index - 1]
             progress.log(f"  Selected model: {selected}")
             return server, selected
-        except (ValueError, IndexError):
+        except ValueError:
             progress.log(f"  ! Choose 1-{len(models)}.")
 
 
@@ -639,13 +645,13 @@ def main():
                 args.explicit_options.add(matches[0] if len(matches) == 1 else flag)
     if hasattr(args, "model_server"):
         args.model_server = args.model_server or review.SERVER
-        args.model = args.model or review.MODEL
     if (not guided and args.command == "run" and args.through in ("local-review", "report")
             and not args.resume and sys.stdin.isatty()):
         with progress.console(sys.stderr, plain=args.plain, verbose=args.verbose, quiet=args.quiet):
-            args.model_server, _ = model_choices(args.model_server)
-            if "--model" not in raw:
+            if args.model is None:
                 args.model_server, args.model = choose_model(args.model_server)
+            else:
+                args.model_server, _ = model_choices(args.model_server)
     if args.command == "activity-roots" or (args.command == "run" and not args.resume):
         args.callback = tuple(dict.fromkeys(args.callback or dex.CALLBACKS))
     with progress.console(sys.stderr, plain=args.plain, verbose=args.verbose, quiet=args.quiet):

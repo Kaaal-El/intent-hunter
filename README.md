@@ -1,114 +1,73 @@
 # Intent Hunter
 
-From project root, install command into PATH with `pipx`:
+**Trace Android Intent inputs from exported activities to the code that uses them.**
+
+Analyze a single APK locally without running it. Follow Intent extras, Bundles, and data URIs through DEX calls, then inspect the evidence in an HTML report.
+
+## Quick start
+
+From the repository root, with the [requirements](#requirements) installed:
 
 ```sh
 pipx install .
-```
-
-Fresh reinstall after updates:
-
-```sh
-pipx uninstall intent-hunter >/dev/null 2>&1 || true
-pipx install .
-```
-
-Use `pip` inside a virtual environment:
-
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install --no-cache-dir --force-reinstall .
-```
-
-Activate `.venv` before each use:
-
-```sh
-. .venv/bin/activate
-intent-hunter
-```
-
-Without arguments, Intent Hunter asks for the APK, output folder, model host if needed, and model.
-
-Pass the APK and any pipeline options directly. The explicit `run` command also works. In an interactive terminal, Intent Hunter prompts for missing inputs and checks the model host when review is enabled.
-
-```sh
 intent-hunter path/to/app.apk --out runs/app
 ```
 
-Open the printed `report.html` path for a call tree per incoming Intent read. The tree expands app calls that carry the tracked value and highlights input reads, WebView destinations, and unresolved evidence. `intent-usage.json` contains full evidence, coverage gaps, and local model observations.
+Open `runs/app/report.html`. Run `intent-hunter` on its own for guided setup.
 
-## Resume a run
+### Requirements
 
-Run the same command with the same output directory. Intent Hunter resumes automatically when it finds a saved run.
-
-```sh
-intent-hunter path/to/app.apk --out runs/app
-```
-
-Resume verifies the APK and completed stage files, then starts at the first unfinished stage. It restores the saved analysis options and reuses completed model windows. A request interrupted before its result was saved is retried. If a stage file is missing or changed, resume rebuilds that stage and its dependents.
-
-You can omit the APK path when the run saved it (`intent-hunter --out runs/app`). The `--resume` flag still works and requires an existing saved run. For older runs, supply the original APK and any custom settings the run did not save.
-
-## Setup
-
-| Requirement | Configuration |
+| Tool | Setup |
 | --- | --- |
-| Python | 3.9 or newer. The tool uses the standard library only. |
-| Install | `pipx install .`, or use the virtual-environment steps above. |
-| Java | JDK 17 or newer through `JAVA_HOME`. |
-| Android SDK | Command-Line Tools with `apkanalyzer`. Set `ANDROID_HOME` or `ANDROID_SDK_ROOT`, or keep `apkanalyzer` on `PATH`. |
-| JADX | JADX distribution JAR. Set `JADX_JAR`, or pass `--jadx-jar /path/to/jadx-all.jar`. |
+| Python 3.9+ | Install with `pipx`, or use `python -m pip install .` in an active virtual environment. |
+| JDK 17+ | Put `java` on `PATH` or set `JAVA_HOME`. |
+| Android SDK Command-Line Tools | Put `apkanalyzer` on `PATH` or set `ANDROID_HOME` or `ANDROID_SDK_ROOT`. |
+| JADX distribution | Set `JADX_JAR` to the `jadx-*-all.jar` file or pass `--jadx-jar`. |
+| Local LLM (optional) | For model-assisted review, serve a chat model through an OpenAI-compatible loopback API. |
 
-The guided run checks `http://127.0.0.1:1234/v1/models`, lists available models, and asks you to choose one. If that host fails, enter another local OpenAI-compatible host.
+## Analysis options
 
-For scripts, use explicit arguments:
+<details>
+<summary><strong>Select activities or resume a run</strong></summary>
 
-```sh
-python3 -m intent_hunter path/to/app.apk --out runs/app \
-  --model-server http://127.0.0.1:1234 \
-  --model qwen/qwen3.5-9b
-```
+- Pass `--activity com.example.MainActivity` to trace one activity. Repeat the flag to trace several, or use `--activity all` for every eligible activity and alias.
+- The terminal prompt selects all eligible roots after 10 seconds of inactivity.
+- Run `intent-hunter --out runs/app` to resume from the first unfinished or invalid stage. Add `--activity all` to expand the saved selection.
 
-JVM analysis has no timeout by default for large APKs. Set `--jvm-timeout 3600` to cap it at one hour.
+</details>
 
-Local model inference also has no socket timeout by default. Set `--model-timeout 3600` for a one-hour socket timeout.
+<details>
+<summary><strong>Use a local model</strong></summary>
 
-In a terminal, value flow lists manifest-eligible activities and aliases after input discovery. These must be exported and enabled, have no effective launch permission, and resolve to a concrete DEX implementation. `component-inventory.json` records manifest exclusion reasons and adds DEX exclusion reasons after root resolution. `activity-roots.json` records all root exclusions. Launch on a device still depends on the Android user, device state, and Intent.
+Choose a model in the terminal or pass `--model MODEL_ID` in a script. Model review adds evidence-linked explanations through an OpenAI-compatible loopback server. The server defaults to `http://127.0.0.1:1234` and can be changed with `--model-server`.
 
-Enter one or more numbers, or `a` for all. After 10 seconds without keyboard input, the prompt selects all eligible activities. Typing, deleting, and navigation keys restart the timer. Scripts can select roots directly:
+A noninteractive run still writes both reports if model-dependent review is pending. It exits with status `1`.
 
-```sh
-python3 -m intent_hunter app.apk --out runs/app \
-  --activity com.example.MainActivity
-```
+</details>
 
-Repeat `--activity` or provide comma-separated activity names. Selection happens after input discovery and before Stage 6 value flow.
+<details>
+<summary><strong>Generate a report without a model</strong></summary>
 
-To expand a saved run to all eligible activities and aliases, use the same output directory:
+Use a fresh output directory to run static analysis and render the results:
 
 ```sh
-intent-hunter --out runs/app --activity all
+intent-hunter path/to/app.apk --out runs/static \
+  --activity all --through value-flow
+intent-hunter report runs/static --out runs/static
 ```
 
-When the selection expands, resume reuses valid Stages 1–5 and rebuilds value flow, local review, and the report. Omitting `--activity` on resume keeps the saved selection.
+</details>
 
-Resuming a run created with the previous filter rebuilds activity roots and the affected downstream artifacts.
+See `intent-hunter run --help` for pipeline options and `intent-hunter --help` for standalone stages.
 
-If the server is unavailable during a scripted run, analysis and report generation continue. Review status stays pending.
+## Reports
 
-## Pipeline
+| Output | What to look for |
+| --- | --- |
+| `report.html` | Call trees with input reads, downstream uses, verified guards, and unresolved calls. |
+| `intent-usage.json` | Full analysis evidence, coverage gaps, and available model annotations. |
+| `component-inventory.json` | Manifest declarations, including activities, aliases, services, receivers, and providers. |
 
-`APK` → `Intake` → `Manifest` → `DEX` → `Graph` → `Inputs` → `Flow` → `Review` → `Report`
+### Value flow and review evidence
 
-| Stage | Does | Writes |
-| --- | --- | --- |
-| 1 · Intake | Validates APK and inventories DEX files. | `apk-inventory.json` |
-| 2 · Manifest | Decodes components and export rules. | `AndroidManifest.xml`, `component-inventory.json` |
-| 3 · DEX | Indexes classes, methods, and calls. | `dex-index.json`, `activity-roots.json` |
-| 4 · Graph | Resolves and traverses reachable calls. | `dispatch.json`, `call-graph.json` |
-| 5 · Inputs | Finds Intent and Bundle reads. | `input-reads.json` |
-| 6 · Flow | Traces values to downstream uses. | `value-flow.json` |
-| 7 · Review | Adds optional local-model analysis. | `local-review/` |
-| 8 · Report | Renders readable findings. | `intent-usage.json`, `report.html` |
+Tracing starts from enabled, exported activities and aliases with no launch permission and a concrete DEX implementation. Evidence IDs connect roots, input reads, call sites, and tracked arguments. Reflection, dynamic loading, and unmodeled callbacks can limit coverage.
