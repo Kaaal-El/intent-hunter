@@ -3,6 +3,8 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import jadx.api.plugins.input.data.IClassData;
 import jadx.api.plugins.input.data.ICodeReader;
 import jadx.api.plugins.input.data.IFieldRef;
@@ -108,8 +110,8 @@ class DexStage {
                 case "roots" -> write(args[3], roots(
                         read(args[1]), read(args[2]), Arrays.asList(args).subList(4, args.length)));
                 case "dispatch" -> write(args[2], new Dispatch(read(args[1])).index());
-                case "inputs" -> write(args[4], new InputDiscovery(read(args[3]), read(args[2])).scan(args[1]));
-                case "value-flow" -> write(args[5], new ValueFlow(read(args[2]), read(args[3]), read(args[4]),
+                case "inputs" -> write(args[4], new InputDiscovery(Path.of(args[3]), read(args[2])).scan(args[1]));
+                case "value-flow" -> write(args[5], new ValueFlow(read(args[2]), Path.of(args[3]), read(args[4]),
                         Arrays.asList(args).subList(6, args.length))
                         .scan(args[1]));
                 default -> throw new IllegalArgumentException("Unknown DEX agent");
@@ -654,6 +656,9 @@ class InputDiscovery {
     record Call(String owner, String signature, String kind, boolean keyed, boolean frameworkTarget) {}
     record Instruction(DexCode.Op op, String literal, Call call) {}
     record Location(String dex, int header) {}
+    record IndexedMethod(String signature, Location location) {}
+    record Site(String edgeId, String dex, int fileOffset, String opcode, String target,
+                boolean frameworkTarget) {}
     record Read(String id, String method_id, String edge_id, String dex_file, int dex_header_offset,
                 int instruction_offset, int file_offset, String getter, String kind, String key_status,
                 String key, Origin receiver_origin, List<String> roots) {}
@@ -661,50 +666,144 @@ class InputDiscovery {
 
     private final JsonObject inventory;
     private final String hash;
-    private final Map<String, JsonObject> methods = new LinkedHashMap<>();
-    private final Map<String, Map<Integer, JsonObject>> sites = new HashMap<>();
+    private final Map<String, IndexedMethod> methods = new LinkedHashMap<>();
+    private final Map<String, Map<Integer, Site>> sites = new HashMap<>();
     private final Map<String, List<String>> roots = new HashMap<>();
     private final Set<String> callbacks = new HashSet<>();
     private final Map<String, String> parents = new HashMap<>();
     private final Map<String, ICodeReader> code = new HashMap<>();
 
-    InputDiscovery(JsonObject graph, JsonObject inventory) {
+    InputDiscovery(Path graph, JsonObject inventory) throws IOException {
         this.inventory = inventory;
         hash = DexStage.string(inventory, "apk_sha256");
-        if (hash == null || !hash.equals(DexStage.string(graph, "apk_sha256"))
-                || graph.get("schema_version").getAsInt() != 1
+        String graphHash = null;
+        String traversal = null;
+        int version = 0;
+        var sections = new HashSet<String>();
+        try (var reader = new JsonReader(Files.newBufferedReader(graph))) {
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String section = reader.nextName();
+                sections.add(section);
+                switch (section) {
+                    case "apk_sha256" -> graphHash = DexStage.JSON.fromJson(reader, String.class);
+                    case "schema_version" -> version = reader.nextInt();
+                    case "traversal_status" -> traversal = DexStage.JSON.fromJson(reader, String.class);
+                    case "methods" -> readMethods(reader);
+                    case "edges" -> readSites(reader);
+                    case "roots" -> readRoots(reader);
+                    default -> reader.skipValue();
+                }
+            }
+            reader.endObject();
+            if (reader.peek() != JsonToken.END_DOCUMENT) {
+                throw new IllegalArgumentException("Unexpected data after call graph");
+            }
+        }
+        if (hash == null || !hash.equals(graphHash) || version != 1
                 || inventory.get("schema_version").getAsInt() != 1) {
             throw new IllegalArgumentException("Expected version 1 artifacts with matching APK SHA-256 values");
         }
-        if (!"complete".equals(DexStage.string(graph, "traversal_status"))) {
+        if (!"complete".equals(traversal)) {
             throw new IllegalArgumentException("Input discovery requires a completed call graph");
         }
-        for (var entry : graph.getAsJsonArray("methods")) {
-            var method = entry.getAsJsonObject();
+        if (!sections.containsAll(Set.of("methods", "edges", "roots"))) {
+            throw new IllegalArgumentException("Call graph must contain methods, edges, and roots");
+        }
+        for (var entry : sites.entrySet()) {
+            if (!methods.containsKey(entry.getKey())) {
+                throw new IllegalArgumentException("Invalid call graph edge "
+                        + entry.getValue().values().iterator().next().edgeId());
+            }
+        }
+    }
+
+    private void readMethods(JsonReader reader) throws IOException {
+        reader.beginArray();
+        while (reader.hasNext()) {
+            var method = JsonParser.parseReader(reader).getAsJsonObject();
             String id = DexStage.string(method, "id");
-            if (methods.put(id, method) != null) {
+            var location = new Location(DexStage.string(method, "dex_file"), method.get("dex_header_offset").getAsInt());
+            if (methods.put(id, new IndexedMethod(DexStage.string(method, "signature"), location)) != null) {
                 throw new IllegalArgumentException("Duplicate call graph method " + id);
             }
         }
-        for (var entry : graph.getAsJsonArray("edges")) {
-            var edge = entry.getAsJsonObject();
-            String caller = DexStage.string(edge, "caller");
-            int offset = edge.getAsJsonObject("site").get("instruction_offset").getAsInt();
-            if (!methods.containsKey(caller)
-                    || sites.computeIfAbsent(caller, ignored -> new HashMap<>()).put(offset, edge) != null) {
-                throw new IllegalArgumentException("Invalid call graph edge " + DexStage.string(edge, "id"));
+        reader.endArray();
+    }
+
+    private void readSites(JsonReader reader) throws IOException {
+        var progress = new DexStage.Progress("Indexing call sites", -1);
+        reader.beginArray();
+        while (reader.hasNext()) {
+            String caller = null;
+            String id = null;
+            JsonObject invoke = null;
+            Boolean frameworkTarget = null;
+            reader.beginObject();
+            while (reader.hasNext()) {
+                switch (reader.nextName()) {
+                    case "caller" -> caller = reader.nextString();
+                    case "id" -> id = reader.nextString();
+                    case "site" -> invoke = JsonParser.parseReader(reader).getAsJsonObject();
+                    case "targets" -> {
+                        reader.beginArray();
+                        frameworkTarget = !reader.hasNext();
+                        while (reader.hasNext()) {
+                            reader.skipValue();
+                        }
+                        reader.endArray();
+                    }
+                    default -> reader.skipValue();
+                }
+            }
+            reader.endObject();
+            if (caller == null || id == null || invoke == null || frameworkTarget == null) {
+                throw new IllegalArgumentException("Invalid call graph edge " + id);
+            }
+            int offset = invoke.get("instruction_offset").getAsInt();
+            var site = new Site(id, DexStage.string(invoke, "dex_file"), invoke.get("file_offset").getAsInt(),
+                    DexStage.string(invoke, "opcode"), DexStage.string(invoke, "target_method"), frameworkTarget);
+            if (sites.computeIfAbsent(caller, ignored -> new HashMap<>()).put(offset, site) != null) {
+                throw new IllegalArgumentException("Invalid call graph edge " + id);
+            }
+            progress.step();
+        }
+        reader.endArray();
+        progress.report();
+    }
+
+    private void readRoots(JsonReader reader) throws IOException {
+        reader.beginArray();
+        while (reader.hasNext()) {
+            String name = null;
+            var reachable = new ArrayList<String>();
+            reader.beginObject();
+            while (reader.hasNext()) {
+                switch (reader.nextName()) {
+                    case "component" -> name = reader.nextString();
+                    case "reachable_method_ids" -> {
+                        reader.beginArray();
+                        while (reader.hasNext()) {
+                            reachable.add(reader.nextString());
+                        }
+                        reader.endArray();
+                    }
+                    case "entry_method_ids" -> {
+                        reader.beginArray();
+                        while (reader.hasNext()) {
+                            callbacks.add(reader.nextString());
+                        }
+                        reader.endArray();
+                    }
+                    default -> reader.skipValue();
+                }
+            }
+            reader.endObject();
+            for (String method : reachable) {
+                roots.computeIfAbsent(method, ignored -> new ArrayList<>()).add(name);
             }
         }
-        for (var entry : graph.getAsJsonArray("roots")) {
-            var root = entry.getAsJsonObject();
-            String name = DexStage.string(root, "component");
-            for (var method : root.getAsJsonArray("reachable_method_ids")) {
-                roots.computeIfAbsent(method.getAsString(), ignored -> new ArrayList<>()).add(name);
-            }
-            for (var method : root.getAsJsonArray("entry_method_ids")) {
-                callbacks.add(method.getAsString());
-            }
-        }
+        reader.endArray();
     }
 
     Artifact scan(String apk) throws IOException {
@@ -717,8 +816,7 @@ class InputDiscovery {
                 var ref = method.getMethodRef();
                 String id = type + "->" + DexStage.signature(ref);
                 var indexed = methods.get(id);
-                if (indexed == null || !file.equals(DexStage.string(indexed, "dex_file"))
-                        || header != indexed.get("dex_header_offset").getAsInt()) {
+                if (indexed == null || !location.equals(indexed.location())) {
                     return;
                 }
                 if (locations.put(id, location) != null) {
@@ -749,7 +847,7 @@ class InputDiscovery {
     }
 
     private List<Read> reads(String method, Location location, ICodeReader reader,
-                             Map<Integer, JsonObject> edges) {
+                             Map<Integer, Site> edges) {
         var instructions = new ArrayList<Instruction>();
         var remaining = new HashSet<>(edges.keySet());
         reader.visitInstructions(insn -> {
@@ -759,27 +857,26 @@ class InputDiscovery {
             int offset = op.offset();
             Call call = null;
             if (name.startsWith("INVOKE_")) {
-                var edge = edges.get(offset);
-                if (edge == null) {
+                var site = edges.get(offset);
+                if (site == null) {
                     throw new IllegalArgumentException("Missing call graph edge at " + method + "@" + offset);
                 }
                 remaining.remove(offset);
-                var site = edge.getAsJsonObject("site");
-                if (insn.getFileOffset() != site.get("file_offset").getAsInt()
-                        || !location.dex().equals(DexStage.string(site, "dex_file"))
-                        || !insn.getOpcodeMnemonic().equals(DexStage.string(site, "opcode"))) {
+                if (insn.getFileOffset() != site.fileOffset()
+                        || !location.dex().equals(site.dex())
+                        || !insn.getOpcodeMnemonic().equals(site.opcode())) {
                     throw new IllegalArgumentException("Mismatched call site at " + method + "@" + offset);
                 }
                 if (insn.getIndexType() == InsnIndexType.METHOD_REF) {
                     var ref = insn.getIndexAsMethod();
                     String signature = DexStage.signature(ref);
                     String owner = ref.getParentClassType();
-                    if (!(owner + "->" + signature).equals(DexStage.string(site, "target_method"))) {
+                    if (!(owner + "->" + signature).equals(site.target())) {
                         throw new IllegalArgumentException("Mismatched call target at " + method + "@" + offset);
                     }
                     if (!name.startsWith("INVOKE_STATIC") && op.regs().length > 0
                             && !name.startsWith("INVOKE_POLYMORPHIC")) {
-                        call = classify(owner, signature, edge.getAsJsonArray("targets").isEmpty());
+                        call = classify(owner, signature, site.frameworkTarget());
                     }
                 }
             }
@@ -794,7 +891,7 @@ class InputDiscovery {
 
         var initial = new HashMap<Integer, Value>();
         if (callbacks.contains(method)) {
-            String signature = DexStage.string(methods.get(method), "signature");
+            String signature = methods.get(method).signature();
             int lastRegister = reader.getRegistersCount() - 1;
             if (NEW_INTENT.equals(signature)) {
                 initial.put(lastRegister, value(new Origin("on_new_intent", null)));
@@ -829,11 +926,10 @@ class InputDiscovery {
                 var keyValue = state.get(insn.op().regs()[1]);
                 key = keyValue == null ? null : keyValue.literal();
             }
-            var edge = edges.get(insn.op().offset());
-            var site = edge.getAsJsonObject("site");
-            String edgeId = DexStage.string(edge, "id");
+            var site = edges.get(insn.op().offset());
+            String edgeId = site.edgeId();
             result.add(new Read("read:" + edgeId, method, edgeId, location.dex(), location.header(),
-                    insn.op().offset(), site.get("file_offset").getAsInt(), DexStage.string(site, "target_method"),
+                    insn.op().offset(), site.fileOffset(), site.target(),
                     call.kind(), call.keyed() ? (key == null ? UNKNOWN : "known") : "not_applicable",
                     key, origin(state.get(insn.op().regs()[0])), roots.getOrDefault(method, List.of())));
         }
@@ -1182,9 +1278,12 @@ class ValueFlow {
     private final Set<String> intentWriters = new HashSet<>();
     private final Map<Field, Set<String>> fieldReaders = new HashMap<>();
 
-    ValueFlow(JsonObject inventory, JsonObject graph, JsonObject reads, List<String> selectedRoots) {
+    ValueFlow(JsonObject inventory, Path graph, JsonObject reads, List<String> selectedRoots) throws IOException {
         this.inventory = inventory;
-        var loadedGraph = DexStage.JSON.fromJson(graph, Graph.class);
+        Graph loadedGraph;
+        try (var reader = Files.newBufferedReader(graph)) {
+            loadedGraph = DexStage.JSON.fromJson(reader, Graph.class);
+        }
         this.graph = selectedRoots.isEmpty() ? loadedGraph : selectRoots(loadedGraph, new HashSet<>(selectedRoots));
         this.reads = DexStage.JSON.fromJson(reads, InputDiscovery.Artifact.class);
         String hash = DexStage.string(inventory, "apk_sha256");
