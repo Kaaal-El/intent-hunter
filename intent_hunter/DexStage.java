@@ -3,8 +3,10 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.TypeAdapter;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
+import com.google.gson.stream.JsonWriter;
 import jadx.api.plugins.input.data.IClassData;
 import jadx.api.plugins.input.data.ICodeReader;
 import jadx.api.plugins.input.data.IFieldRef;
@@ -1280,10 +1282,7 @@ class ValueFlow {
 
     ValueFlow(JsonObject inventory, Path graph, JsonObject reads, List<String> selectedRoots) throws IOException {
         this.inventory = inventory;
-        Graph loadedGraph;
-        try (var reader = Files.newBufferedReader(graph)) {
-            loadedGraph = DexStage.JSON.fromJson(reader, Graph.class);
-        }
+        var loadedGraph = readGraph(graph);
         this.graph = selectedRoots.isEmpty() ? loadedGraph : selectRoots(loadedGraph, new HashSet<>(selectedRoots));
         this.reads = DexStage.JSON.fromJson(reads, InputDiscovery.Artifact.class);
         String hash = DexStage.string(inventory, "apk_sha256");
@@ -1296,6 +1295,29 @@ class ValueFlow {
             throw new IllegalArgumentException("Value flow requires a completed call graph");
         }
         indexEvidence();
+    }
+
+    private static Graph readGraph(Path path) throws IOException {
+        // Method and edge IDs recur in dispatch targets and in every root that reaches them.
+        var strings = new HashMap<String, String>();
+        var adapter = DexStage.JSON.getAdapter(String.class);
+        var graphJson = DexStage.JSON.newBuilder().registerTypeAdapter(String.class, new TypeAdapter<String>() {
+            @Override
+            public String read(JsonReader reader) throws IOException {
+                String value = adapter.read(reader);
+                if (value == null) return null;
+                String existing = strings.putIfAbsent(value, value);
+                return existing == null ? value : existing;
+            }
+
+            @Override
+            public void write(JsonWriter writer, String value) throws IOException {
+                adapter.write(writer, value);
+            }
+        }).create();
+        try (var reader = Files.newBufferedReader(path)) {
+            return graphJson.fromJson(reader, Graph.class);
+        }
     }
 
     private static Graph selectRoots(Graph graph, Set<String> selected) {
@@ -1627,7 +1649,8 @@ class ValueFlow {
                 var next = analyze(methods.get(context.method()), context, this);
                 var previous = results.put(context, next);
                 if (previous == null || !next.returned().equals(previous.returned())
-                        || !next.storedIntent().equals(previous.storedIntent()) || !next.uses().equals(previous.uses())) {
+                        || !next.storedIntent().equals(previous.storedIntent())
+                        || !next.usedInputSlots().equals(previous.usedInputSlots())) {
                     pending.addAll(dependents.getOrDefault(context, Set.of()));
                 }
             }
@@ -1777,7 +1800,8 @@ class ValueFlow {
                 if (atom.kind() == Kind.INPUT_SLOT) usedInputSlots.add(atom);
             }
         }
-        return new Analysis(Set.copyOf(returned), Set.copyOf(storedIntent), uses, Set.copyOf(usedInputSlots));
+        return new Analysis(Set.copyOf(returned), Set.copyOf(storedIntent), List.copyOf(uses),
+                Set.copyOf(usedInputSlots));
     }
 
     private static void merge(int offset, Map<Integer, Set<Atom>> incoming,
@@ -2174,7 +2198,8 @@ class ValueFlow {
 
     private static void add(List<Use> uses, DexCode.Op op, String role, String operation, String edge,
                             String target, Integer word, List<String> reasons, Set<Atom> values) {
-        if (!values.isEmpty()) {
+        // Type and Intent markers alone cannot produce evidence or a used argument summary.
+        if (values.stream().anyMatch(atom -> atom.readId() != null)) {
             uses.add(new Use(op, role, operation, edge, target, word, reasons, values));
         }
     }
@@ -2425,7 +2450,6 @@ class ValueFlow {
             args.set(1, Set.of(REDELIVERED_INTENT));
         }
         var entry = new Context(id, List.copyOf(args), stored);
-        focus.resetCalls();
         focus.run(entry);
         for (var item : focus.results.entrySet()) {
             String methodId = item.getKey().method();
@@ -2457,7 +2481,9 @@ class ValueFlow {
                 }
             }
         }
-        return withoutInputSlots(focus.results.get(entry).storedIntent());
+        var storedIntent = withoutInputSlots(focus.results.get(entry).storedIntent());
+        focus.resetCalls();
+        return storedIntent;
     }
 
     private Evidence evidence(String id, Use use, int sequence) {
